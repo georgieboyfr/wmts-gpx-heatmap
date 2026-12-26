@@ -80,7 +80,7 @@ def test_year_layers_in_capabilities_tiles_and_admin(main, client, tmp_path):
     caps = ET.fromstring(client.get("/wmts", params={"REQUEST": "GetCapabilities"}).content)
     ns = {"w": "http://www.opengis.net/wmts/1.0", "ows": "http://www.opengis.net/ows/1.1"}
     ids = [e.text for e in caps.findall("w:Contents/w:Layer/ows:Identifier", ns)]
-    assert ids == ["heatmap", "heatmap-current", f"heatmap-{year}", "heatmap-2021"]
+    assert ids == ["heatmap", "heatmap-current", f"heatmap-{year}", "heatmap-2021", "heatmap-new"]
 
     old, new = mercantile.tile(2.005, 48.85, 14), mercantile.tile(2.205, 48.85, 14)
 
@@ -96,7 +96,8 @@ def test_year_layers_in_capabilities_tiles_and_admin(main, client, tmp_path):
     info = client.get("/admin/api/layers", headers=AUTH).json()
     assert info["current_year"] == year and "fire" in info["presets"]
     assert [(lay["id"], lay["files"]) for lay in info["layers"]] == [
-        ("heatmap", 2), ("heatmap-current", 1), (f"heatmap-{year}", 1), ("heatmap-2021", 1)]
+        ("heatmap", 2), ("heatmap-current", 1), (f"heatmap-{year}", 1), ("heatmap-2021", 1),
+        ("heatmap-new", None)]
 
     before = main.engine.get_tile_path(14, new.x, new.y, year).read_bytes()
     r = client.put("/admin/api/layers/gradients", json={"2021": "fire"}, headers=AUTH)
@@ -252,4 +253,4 @@ def test_logs_endpoint(main, client):
 
 
 def test_health(client):
-    assert client.get("/health").json() == {"status": "ok", "version": "1.1.0", "points": 0}
+    assert client.get("/health").json() == {"status": "ok", "version": "1.2.0", "points": 0}

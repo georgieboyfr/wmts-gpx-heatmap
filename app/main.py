@@ -4,12 +4,14 @@ import io
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List
+from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
 
 from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Request, Response
@@ -19,7 +21,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, garmin_account, garmin_sync, gradients, heatmap, watcher
+from . import __version__, garmin_account, garmin_sync, gradients, heatmap, privacy, sports, watcher
 from .gpx_utils import is_gpx, normalize_path
 from .jobs import JobCancelled, JobManager, LogBuffer
 from .settings import Settings, load_config
@@ -49,6 +51,14 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 SESSION_COOKIE = "wmts_admin"
 SESSION_MAX_AGE = 30 * 24 * 3600
 CURRENT = "current"  # suffixe de la couche de l'année en cours : <layer>-current
+UNKNOWN = object()  # nom de couche inexistant
+TILE_CACHE_S = int(CONFIG["server"].get("tile_cache_seconds", 300))
+# adresses d'exemple : si BASE_URL n'a pas été réglée, l'adresse de la requête la remplace
+PLACEHOLDER_HOSTS = {"ton-nas", "your-nas", "nas", "localhost", "127.0.0.1", "heatmap.example.com"}
+BASE_URL_IS_PLACEHOLDER = (urlsplit(BASE_URL).hostname or "") in PLACEHOLDER_HOSTS
+ENV_MAP_TOKEN = os.environ.get("MAP_TOKEN", "").strip()
+if ENV_MAP_TOKEN and not privacy.TOKEN_RE.fullmatch(ENV_MAP_TOKEN):
+    raise ValueError("MAP_TOKEN invalide : 8 à 128 caractères parmi A-Z a-z 0-9 _ -")
 
 settings = Settings(CONFIG, CONFIG["paths"].get("settings") or DATA_DIR / "settings.json")
 
@@ -71,7 +81,7 @@ account = garmin_account.GarminAccount(
     env_email=os.environ.get("GARMIN_EMAIL"),
     env_password=os.environ.get("GARMIN_PASSWORD"),
 )
-garmin = garmin_sync.GarminSync(WATCH_DIR)
+garmin = garmin_sync.GarminSync(WATCH_DIR, DATA_DIR / "garmin_sync.json")
 jobs = JobManager()
 
 _garmin_wakeup = threading.Event()
@@ -100,22 +110,43 @@ def submit_rerender(label="Recalcul de toutes les tuiles"):
     def run(job):
         engine.rerender_all(progress=job)
         return {"tuiles": engine.tile_count(max_age=0)}
+    engine.pending_rerender.add()
     return jobs.submit("rerender", label, run, unique=True)
 
 
-def submit_year_rerender(years):
-    years = sorted(years)
+def submit_layers_rerender(keys):
+    keys = sorted(keys, key=str)
 
     def run(job):
-        engine.rerender_all(progress=job, years=years, include_global=False)
+        engine.rerender_all(progress=job, layers=keys, include_global=False)
         return {"tuiles": engine.tile_count(max_age=0)}
-    return jobs.submit("rerender-years", f"Recalcul des tuiles {', '.join(map(str, years))}", run)
+    engine.pending_rerender.add(keys)
+    return jobs.submit("rerender-layers", f"Recalcul des tuiles {', '.join(map(str, keys))}", run)
 
 
-def submit_year_backfill():
+def submit_zones():
     def run(job):
-        return {"fichiers lus": engine.backfill_years(progress=job)}
-    return jobs.submit("years", "Lecture des dates des activités", run, unique=True)
+        engine.render_zones(progress=job)
+        return {"tuiles": engine.tile_count(max_age=0)}
+    return jobs.submit("zones", "Recalcul des tuiles autour des zones masquées", run)
+
+
+def submit_backfill():
+    def run(job):
+        return {"fichiers lus": engine.backfill_activities(progress=job)}
+    return jobs.submit("backfill", "Lecture des dates et des sports des activités", run, unique=True)
+
+
+def resume_interrupted():
+    """Reprend les recalculs qu'un arrêt du service a laissés en plan (les tuiles d'un import
+    interrompu sont reprises par l'import initial)."""
+    layers = engine.pending_rerender.layers
+    if layers is None:
+        submit_rerender("Reprise du recalcul interrompu")
+    elif layers:
+        submit_layers_rerender(layers)
+    if engine.pending_rerender.boxes:
+        submit_zones()
 
 
 def submit_retry(paths):
@@ -212,9 +243,16 @@ async def lifespan(app):
     observer = watcher.start_watcher(_on_watch_ready, WATCH_DIR, ignore=garmin.is_claimed)
     log.info("Watcher démarré sur %s", WATCH_DIR)
     submit_rescan("Import initial")
-    if engine.needs_year_backfill():
-        # base créée avant les couches annuelles : l'année de chaque activité est lue une fois
-        submit_year_backfill()
+    if engine.needs_backfill():
+        # base créée avant les couches par année ou par sport : chaque activité est relue une fois
+        submit_backfill()
+    resume_interrupted()
+    if BASE_URL_IS_PLACEHOLDER:
+        log.warning("BASE_URL non définie (%s) : l'adresse vue par le client est utilisée dans GetCapabilities. "
+                    "Définir BASE_URL avec l'adresse publique du service.", BASE_URL)
+    if not map_token():
+        log.info("Carte accessible sans jeton : à protéger depuis l'admin (onglet Confidentialité) "
+                 "si le service est ouvert sur internet.")
     threading.Thread(target=_garmin_loop, daemon=True, name="garmin-loop").start()
     if not ADMIN_TOKEN:
         log.warning("ADMIN_TOKEN non défini : l'administration (/admin) est désactivée.")
@@ -238,27 +276,93 @@ app.add_middleware(
 )
 
 
+# ---------- accès à la carte ----------
+
+def map_token() -> str:
+    """Jeton exigé pour lire la carte et ses tuiles, vide si elle est publique."""
+    return ENV_MAP_TOKEN or settings.map_token
+
+
+PROTECTED = re.compile(r"/(wmts|tiles|map)(/|\.json$|$)")
+
+
+class MapAccess:
+    """Jeton d'accès placé dans l'adresse : /t/<jeton>/tiles/... Les applis de cartes ne
+    savent envoyer ni en-tête ni cookie, mais acceptent toutes une adresse. Le préfixe est
+    retiré avant le routage : les mêmes routes servent avec et sans jeton."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        path, prefix, token = scope["path"], "", map_token()
+        if path.startswith("/t/"):
+            supplied, _, rest = path[3:].partition("/")
+            # sans jeton défini, une ancienne adresse avec préfixe ne donne pas accès
+            if not token or not secrets.compare_digest(supplied.encode(), token.encode()) \
+                    or not PROTECTED.match("/" + rest):
+                return await Response(status_code=404)(scope, receive, send)
+            prefix, path = f"/t/{token}", "/" + rest
+            scope = {**scope, "path": path, "raw_path": path.encode()}
+        elif token and PROTECTED.match(path):
+            return await Response("Jeton d'accès requis", status_code=403)(scope, receive, send)
+        await self.app({**scope, "map_prefix": prefix}, receive, send)
+
+
+app.add_middleware(MapAccess)
+
+
+def public_base(request: Request, prefix=None) -> str:
+    """Adresse publique du service, avec le jeton de la requête s'il y en a un. Si BASE_URL
+    est restée sur sa valeur d'exemple, c'est celle par laquelle le client est arrivé."""
+    base = BASE_URL
+    if BASE_URL_IS_PLACEHOLDER and request.headers.get("host"):
+        proto = request.headers.get("x-forwarded-proto", request.url.scheme).split(",")[0].strip()
+        host = request.headers.get("x-forwarded-host", request.headers["host"]).split(",")[0].strip()
+        if proto in ("http", "https") and re.fullmatch(r"[\w.\-\[\]:]+", host):
+            base = f"{proto}://{host}"
+    return base + (request.scope.get("map_prefix", "") if prefix is None else prefix)
+
+
 # ---------- WMTS ----------
 
-def layer_year(name):
-    """Année servie par une couche : None pour la couche « toutes années » (<layer>),
-    l'année pour <layer>-2024, l'année en cours pour <layer>-current. Un autre nom sert la
-    couche globale (compatibilité avec les clients qui ignorent le nom de couche)."""
-    if name and name.startswith(LAYER + "-"):
-        suffix = name[len(LAYER) + 1:]
+def layer_key(name):
+    """Couche servie sous un nom : None pour la couche « toutes années » (<layer>), l'année
+    pour <layer>-2024 ou <layer>-current, l'identifiant pour <layer>-run, <layer>-new...
+    UNKNOWN si le nom ne correspond à rien."""
+    if name == LAYER:
+        return None
+    prefix, suffix = (name or "")[:len(LAYER) + 1], (name or "")[len(LAYER) + 1:]
+    if prefix == LAYER + "-":
         if suffix == CURRENT:
             return heatmap.current_year()
-        if len(suffix) == 4 and suffix.isdigit():
+        if len(suffix) == 4 and suffix.isascii() and suffix.isdigit():
             return int(suffix)
-    return None
+        if suffix in sports.SPORTS or suffix == gradients.NEW:
+            return suffix
+    return UNKNOWN
+
+
+def wmts_layer_key(name):
+    # un autre nom sert la couche globale : des clients WMTS ignorent le nom de couche
+    key = layer_key(name)
+    return None if key is UNKNOWN else key
 
 
 def layers():
-    """Couches publiées : (identifiant, titre, année ou None), la globale d'abord, puis
-    celle de l'année en cours et une par année d'historique (la plus récente d'abord)."""
+    """Couches publiées : (identifiant, titre, clé, type), la globale d'abord, puis celle de
+    l'année en cours, une par année d'historique, une par sport et les nouveaux chemins."""
     year = heatmap.current_year()
-    out = [(LAYER, TITLE, None), (f"{LAYER}-{CURRENT}", f"{TITLE} — année en cours ({year})", year)]
-    out += [(f"{LAYER}-{y}", f"{TITLE} — {y}", y) for y in sorted(engine.pts.years(), reverse=True)]
+    out = [(LAYER, TITLE, None, "all"), (f"{LAYER}-{CURRENT}", f"{TITLE} — année en cours ({year})", year, CURRENT)]
+    for key in engine.layer_keys():
+        if key == gradients.NEW:
+            out.append((f"{LAYER}-{key}", f"{TITLE} — nouveaux chemins ({year})", key, "new"))
+        elif isinstance(key, str):
+            out.append((f"{LAYER}-{key}", f"{TITLE} — {sports.TITLES[key]}", key, "sport"))
+        else:
+            out.append((f"{LAYER}-{key}", f"{TITLE} — {key}", key, "year"))
     return out
 
 
@@ -288,9 +392,9 @@ def _layer_xml(ident, title, base_url):
     </Layer>"""
 
 
-def build_capabilities() -> str:
+def build_capabilities(base_url) -> str:
     params = engine.params
-    base_url = escape(BASE_URL, {'"': "&quot;"})
+    base_url = escape(base_url, {'"': "&quot;"})
     origin_x, origin_y = -20037508.342789244, 20037508.342789244
     matrices = []
     for z in range(params.min_zoom, params.max_zoom + 1):
@@ -307,7 +411,7 @@ def build_capabilities() -> str:
         <MatrixHeight>{matrix_wh}</MatrixHeight>
       </TileMatrix>""")
     matrices_xml = "".join(matrices)
-    layers_xml = "".join(_layer_xml(ident, title, base_url) for ident, title, _ in layers())
+    layers_xml = "".join(_layer_xml(ident, title, base_url) for ident, title, *_ in layers())
 
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Capabilities xmlns="http://www.opengis.net/wmts/1.0"
@@ -343,21 +447,27 @@ def transparent_png() -> bytes:
     return _transparent_png
 
 
-# une tuile change à chaque import touchant sa zone : le client revalide à chaque
-# fois (réponse 304 sans contenu si son ETag est toujours valable)
-TILE_HEADERS = {"Cache-Control": "no-cache"}
+def tile_headers():
+    # une tuile change à chaque import touchant sa zone : gardée quelques minutes sans rien
+    # redemander (déplacements de la carte), puis revalidée (réponse 304 sans contenu si son
+    # ETag est toujours valable). `private` : un cache partagé ne la garde pas si elle est protégée
+    scope = "private" if map_token() else "public"
+    return {"Cache-Control": f"{scope}, max-age={TILE_CACHE_S}" if TILE_CACHE_S > 0 else "no-cache"}
 
 
-def serve_tile(z: int, x: int, y: int, request: Request, year=None) -> Response:
+def serve_tile(z: int, x: int, y: int, request: Request, key=None, hd=False) -> Response:
     try:
-        with open(engine.tile_path(z, x, y, year), "rb") as f:
+        path = engine.hd_tile(z, x, y, key) if hd else engine.tile_path(z, x, y, key)
+        if path is None:
+            raise FileNotFoundError
+        with open(path, "rb") as f:
             content = f.read()
             st = os.fstat(f.fileno())
         etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
     except (FileNotFoundError, NotADirectoryError):
         content, etag = transparent_png(), '"empty"'
 
-    headers = {**TILE_HEADERS, "ETag": etag}
+    headers = {**tile_headers(), "ETag": etag}
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers=headers)
     return Response(content=content, media_type="image/png", headers=headers)
@@ -369,7 +479,7 @@ def wmts_kvp(request: Request):
     params = {k.upper(): v for k, v in request.query_params.items()}
     req = params.get("REQUEST", "").upper()
     if req == "GETCAPABILITIES":
-        return Response(content=build_capabilities(), media_type="application/xml")
+        return Response(content=build_capabilities(public_base(request)), media_type="application/xml")
     if req == "GETTILE":
         try:
             # TileMatrix vaut normalement "12", mais certains clients envoient "EPSG:3857:12"
@@ -378,13 +488,60 @@ def wmts_kvp(request: Request):
             x = int(params["TILECOL"])
         except (KeyError, ValueError):
             return Response(status_code=400, content="Paramètres TILEMATRIX / TILEROW / TILECOL manquants ou invalides")
-        return serve_tile(z, x, y, request, layer_year(params.get("LAYER")))
+        return serve_tile(z, x, y, request, wmts_layer_key(params.get("LAYER")))
     return Response(status_code=400, content="REQUEST non supportée (GetCapabilities / GetTile)")
 
 
 @app.get("/wmts/1.0.0/{layer}/default/GoogleMapsCompatible/{z}/{y}/{x}.png")
 def wmts_restful(layer: str, z: int, y: int, x: int, request: Request):
-    return serve_tile(z, x, y, request, layer_year(layer))
+    return serve_tile(z, x, y, request, wmts_layer_key(layer))
+
+
+# ---------- tuiles XYZ et page de la carte ----------
+
+def _xyz(layer, z, x, y, request, hd):
+    key = layer_key(layer)
+    if key is UNKNOWN:
+        raise HTTPException(404, "Couche inconnue")
+    return serve_tile(z, x, y, request, key, hd)
+
+
+@app.get("/tiles/{layer}/{z:int}/{x:int}/{y:int}@2x.png")
+def xyz_tile_hd(layer: str, z: int, x: int, y: int, request: Request):
+    return _xyz(layer, z, x, y, request, True)
+
+
+@app.get("/tiles/{layer}/{z:int}/{x:int}/{y:int}.png")
+def xyz_tile(layer: str, z: int, x: int, y: int, request: Request):
+    return _xyz(layer, z, x, y, request, False)
+
+
+@app.get("/tiles/{layer}.json")
+def tilejson(layer: str, request: Request):
+    """TileJSON : adresse, zooms et emprise d'une couche, lus par MapLibre, Mapbox, QGIS..."""
+    title = next((t for ident, t, *_ in layers() if ident == layer), None)
+    if title is None:
+        raise HTTPException(404, "Couche inconnue")
+    out = {"tilejson": "2.2.0", "name": title, "scheme": "xyz",
+           "tiles": [f"{public_base(request)}/tiles/{layer}/{{z}}/{{x}}/{{y}}.png"],
+           "minzoom": engine.params.min_zoom, "maxzoom": engine.params.max_zoom}
+    bounds = engine.data_bounds()
+    return {**out, "bounds": bounds} if bounds else out
+
+
+@app.get("/map", include_in_schema=False)
+def map_page():
+    # le jeton est dans l'adresse : seul le domaine est transmis au fond de carte
+    return FileResponse(STATIC_DIR / "map.html", headers={
+        "Cache-Control": "no-cache", "Referrer-Policy": "strict-origin-when-cross-origin",
+        "X-Robots-Tag": "noindex"})
+
+
+@app.get("/map.json")
+def map_info():
+    return {"title": TITLE, "zoom": [engine.params.min_zoom, engine.params.max_zoom],
+            "bounds": engine.data_bounds(),
+            "layers": [{"id": ident, "key": key, "kind": kind} for ident, _, key, kind in layers()]}
 
 
 @app.get("/health")
@@ -482,6 +639,8 @@ def api_status():
             "uptime_s": round(time.time() - STARTED_AT),
             "watch_dir": WATCH_DIR,
             "base_url": BASE_URL,
+            "base_url_is_placeholder": BASE_URL_IS_PLACEHOLDER,
+            "map_prefix": f"/t/{map_token()}" if map_token() else "",
             "layer": LAYER,
             "config_path": CONFIG_PATH,
             "zoom": [params.min_zoom, params.max_zoom],
@@ -573,7 +732,7 @@ def api_settings():
     eff = settings.effective()
     return {
         "effective": {"render": eff["render"], "color_gradient": eff["color_gradient"], "garmin": eff["garmin"]},
-        "overrides": settings.overrides(),
+        "overrides": {k: v for k, v in settings.overrides().items() if k not in ("map_token", "privacy_zones")},
         "defaults": {"render": CONFIG["render"], "color_gradient": CONFIG["color_gradient"],
                      "garmin": CONFIG.get("garmin") or {}},
         "presets": gradients.PRESETS,
@@ -636,42 +795,85 @@ def api_preview(z: int, x: int, y: int, s: str):
 
 
 @admin.get("/api/layers")
-def api_layers():
-    """Couches publiées, avec le dégradé de chaque année et de quoi écrire leurs URL."""
+def api_layers(request: Request):
+    """Couches publiées, avec le dégradé de chacune et de quoi écrire leurs URL."""
     counts = engine.year_stats()
-    choices = engine.year_gradients
+    by_sport = engine.sport_stats()
     out = []
-    for ident, title, year in layers():
-        kind = "all" if year is None else CURRENT if ident.endswith(f"-{CURRENT}") else "year"
-        out.append({"id": ident, "title": title, "year": year, "kind": kind,
-                    "files": sum(counts.values()) if year is None else counts.get(year, 0),
-                    "gradient": choices.get(year) if year is not None else None})
+    for ident, title, key, kind in layers():
+        files = sum(counts.values()) if key is None else None if kind == "new" \
+            else by_sport.get(key, 0) if kind == "sport" else counts.get(key, 0)
+        out.append({"id": ident, "title": title, "key": key, "kind": kind, "files": files,
+                    "gradient": engine.gradient_of(key) if key is not None else None})
+    prefix = f"/t/{map_token()}" if map_token() else ""
     return {
-        "base_url": BASE_URL,
+        "base_url": public_base(request, prefix),
+        "prefix": prefix,
         "layer": LAYER,
         "current_year": heatmap.current_year(),
         "presets": gradients.PRESETS,
         "color_gradient": settings.effective()["color_gradient"],
         "zoom": [engine.params.min_zoom, engine.params.max_zoom],
         "undated": counts.get(0, 0),
-        "unread": counts.get(None, 0),
+        "unread": by_sport.get(None, 0),
         "layers": out,
     }
 
 
 @admin.put("/api/layers/gradients")
-def api_set_year_gradients(values: dict = Body(...)):
-    """{année: identifiant de dégradé, ou null pour reprendre celui de la couche globale}.
-    Seules les années dont le dégradé change sont recalculées."""
+def api_set_year_gradients(request: Request, values: dict = Body(...)):
+    """{année, sport ou "new": identifiant de dégradé, ou null pour reprendre celui de la
+    couche globale}. Seules les couches dont le dégradé change sont recalculées."""
     try:
         settings.set_year_gradients(values)
     except ValueError as e:
         raise HTTPException(400, str(e))
     changed = engine.set_year_gradients(settings.effective()["year_gradients"])
-    changed &= set(engine.pts.years())
-    log.info("Dégradés des couches annuelles modifiés depuis l'admin")
-    job = submit_year_rerender(changed)[0].to_dict() if changed else None
-    return {**api_layers(), "job": job}
+    changed &= set(engine.layer_keys())
+    log.info("Dégradés des couches modifiés depuis l'admin")
+    job = submit_layers_rerender(changed)[0].to_dict() if changed else None
+    return {**api_layers(request), "job": job}
+
+
+# --- confidentialité ---
+
+@admin.get("/api/privacy")
+def api_privacy(request: Request):
+    token = map_token()
+    prefix = f"/t/{token}" if token else ""
+    return {
+        "protected": bool(token),
+        "from_env": bool(ENV_MAP_TOKEN),
+        "map_url": f"{public_base(request, prefix)}/map",
+        "zones": [{k: z[k] for k in ("name", "lat", "lon", "radius_m")} for z in settings.effective()["privacy_zones"]],
+        "bounds": engine.data_bounds(),
+    }
+
+
+class ProtectBody(BaseModel):
+    protected: bool
+
+
+@admin.post("/api/privacy/token")
+def api_set_token(body: ProtectBody, request: Request):
+    """Protège la carte par un nouveau jeton (l'ancien cesse aussitôt de fonctionner), ou la
+    rend publique."""
+    if ENV_MAP_TOKEN:
+        raise HTTPException(400, "Jeton défini par la variable MAP_TOKEN : le modifier dans le fichier compose")
+    settings.set_map_token(privacy.new_token() if body.protected else "")
+    log.info("Accès à la carte : %s", "nouveau jeton" if body.protected else "public")
+    return api_privacy(request)
+
+
+@admin.put("/api/privacy/zones")
+def api_set_zones(request: Request, zones: list = Body(...)):
+    try:
+        zones = settings.set_zones(zones)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    job = submit_zones()[0].to_dict() if engine.set_zones(zones) else None
+    log.info("Zones de confidentialité modifiées : %d zone(s)", len(zones))
+    return {**api_privacy(request), "job": job}
 
 
 @admin.get("/api/garmin")

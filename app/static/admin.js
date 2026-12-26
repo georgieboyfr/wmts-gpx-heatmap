@@ -116,6 +116,7 @@ const state = {
   render: { dirty: false, gradient: [] },
   map: null,
   layers: { data: null, selected: null, map: null, tiles: null, stamp: Date.now() },
+  privacy: { data: null, zones: [], dirty: false, map: null, shapes: null, tiles: null },
 };
 
 // ---------- connexion ----------
@@ -174,6 +175,7 @@ function selectTab(tab) {
   if (tab === "data") loadFiles();
   if (tab === "render") initMap();
   if (tab === "layers") loadLayers();
+  if (tab === "privacy") loadPrivacy();
   if (tab === "logs") pollLogs(true);
 }
 $$(".tabs button").forEach((b) => b.addEventListener("click", () => selectTab(b.dataset.tab)));
@@ -196,7 +198,9 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden && !$
 function renderStatus() {
   const { service, stats, garmin, jobs } = state.status;
   $("#service-line").textContent = t("service.line", { version: service.version, uptime: fmtDuration(service.uptime_s), zmin: service.zoom[0], zmax: service.zoom[1] });
-  $("#caps-link").href = "/wmts?SERVICE=WMTS&REQUEST=GetCapabilities";
+  $("#caps-link").href = `${service.map_prefix}/wmts?SERVICE=WMTS&REQUEST=GetCapabilities`;
+  $("#map-link").href = `${service.map_prefix}/map`;
+  renderNotices(service);
   renderStats(stats, garmin);
   $$('.action-row [data-action="garmin-sync"]').forEach((b) => {
     b.disabled = garmin.state === "disconnected" || !!garmin.sync_job;
@@ -211,17 +215,32 @@ function renderStatus() {
   if (state.lastJobsSignature && signature !== state.lastJobsSignature) {
     if (state.tab === "data") loadFiles();
     if (state.tab === "layers") loadLayers(true);  // tuiles recalculées : carte rechargée
+    if (state.tab === "privacy") refreshZonesTiles();
   }
   state.lastJobsSignature = signature;
+}
+
+function renderNotices(service) {
+  const notices = [];
+  if (service.base_url_is_placeholder) {
+    notices.push(["warn", t("notice.base_url", { base: esc(service.base_url), origin: esc(location.origin) })]);
+  } else if (new URL(service.base_url).host !== location.host && location.protocol === "https:") {
+    notices.push(["warn", t("notice.base_url_differs", { base: esc(service.base_url), origin: esc(location.origin) })]);
+  }
+  // servi en HTTPS : sans doute ouvert sur internet
+  if (!service.map_prefix && location.protocol === "https:")
+    notices.push(["warn", `${t("notice.public")} <button type="button" class="btn ghost small" data-goto="privacy">${t("notice.public_btn")}</button>`]);
+  setHTML($("#dash-notices"), notices.map(([cls, html]) => `<div class="notice ${cls}">${html}</div>`).join(""));
 }
 
 function renderStats(stats, garmin) {
   const failed = stats.files_failed ? `<span class="err">${t("stats.failed", { n: fmtNum(stats.files_failed) })}</span>` : t("stats.no_error");
   const legacy = stats.files_legacy ? ` · ${t("stats.legacy", { n: fmtNum(stats.files_legacy) })}` : "";
+  const dup = stats.files_duplicate ? ` · ${t("stats.duplicate", { n: fmtNum(stats.files_duplicate), count: stats.files_duplicate })}` : "";
   const g = garminState(garmin);
   $("#stats-grid").innerHTML = `
     <div class="stat"><div class="label">${t("stats.files")}</div><div class="value">${fmtNum(stats.files)}</div>
-      <div class="sub">${failed}${legacy}</div></div>
+      <div class="sub">${failed}${dup}${legacy}</div></div>
     <div class="stat"><div class="label">${t("stats.points")}</div><div class="value">${fmtNum(stats.points)}</div>
       <div class="sub">${t("stats.tracks", { n: fmtNum(stats.segments), count: stats.segments })}</div></div>
     <div class="stat"><div class="label">${t("stats.tiles")}</div><div class="value">${fmtNum(stats.tiles)}</div>
@@ -252,7 +271,7 @@ function renderPhase(p) {
 
 function renderResult(job) {
   if (job.error) return `<span class="err-detail">${esc(job.error)}</span>`;
-  if (job.status === "cancelled" && ["reindex", "rerender"].includes(job.kind))
+  if (job.status === "cancelled" && ["reindex", "rerender", "rerender-layers"].includes(job.kind))
     return `<span class="muted">${t("job.partial_tiles")}</span>`;
   if (!job.result) return "";
   return Object.entries(job.result).map(([k, v]) => `${esc(ts(k))}${t("result.sep")}<strong>${esc(typeof v === "number" ? fmtNum(v) : v)}</strong>`).join(" · ");
@@ -491,7 +510,7 @@ $("#files-status").addEventListener("change", () => { state.files.offset = 0; lo
 $("#files-prev").addEventListener("click", () => { state.files.offset = Math.max(0, state.files.offset - state.files.limit); loadFiles(); });
 $("#files-next").addEventListener("click", () => { state.files.offset += state.files.limit; loadFiles(); });
 
-const FILE_STATUS = { ok: [t("file.ok"), "ok"], failed: [t("file.failed"), "err"], legacy: [t("file.legacy"), "warn"] };
+const FILE_STATUS = { ok: [t("file.ok"), "ok"], failed: [t("file.failed"), "err"], legacy: [t("file.legacy"), "warn"], duplicate: [t("file.duplicate"), "info"] };
 
 async function loadFiles() {
   const { offset, limit } = state.files;
@@ -504,7 +523,7 @@ async function loadFiles() {
   $("#files-body").innerHTML = data.items.length ? data.items.map((f) => {
     const [label, cls] = FILE_STATUS[f.status] || [f.status, ""];
     return `<tr>
-      <td><div class="name">${esc(f.name)}</div>${f.error ? `<div class="err-detail">${esc(f.error)}</div>` : ""}</td>
+      <td><div class="name">${esc(f.name)}</div>${f.error ? `<div class="err-detail">${esc(f.error)}</div>` : ""}${f.duplicate_of ? `<div class="muted small">${t("data.duplicate_of", { name: esc(f.duplicate_of) })}</div>` : ""}</td>
       <td><span class="badge ${cls}">${label}</span></td>
       <td class="num">${fmtNum(f.points)}</td>
       <td class="num">${fmtBytes(f.size)}</td>
@@ -741,6 +760,12 @@ function updateMapStatus() {
   el.hidden = false;
 }
 
+// tuiles publiées, avec le jeton d'accès s'il y en a un et en double densité si l'écran l'est
+function tileUrl(layer, stamp) {
+  const prefix = state.status ? state.status.service.map_prefix : "";
+  return `${prefix}/tiles/${encodeURIComponent(layer)}/{z}/{x}/{y}{r}.png?t=${stamp}`;
+}
+
 function updatePreviewLayer() {
   const map = state.map;
   if (!map) return;
@@ -753,7 +778,7 @@ function updatePreviewLayer() {
     [minZoom, maxZoom] = [cfg.render.min_zoom, cfg.render.max_zoom];
   } else {
     const layer = state.status ? state.status.service.layer : "heatmap";
-    url = `/wmts/1.0.0/${encodeURIComponent(layer)}/default/GoogleMapsCompatible/{z}/{y}/{x}.png?t=${Date.now()}`;
+    url = tileUrl(layer, Date.now());
     [minZoom, maxZoom] = state.status ? state.status.service.zoom : [0, 18];
   }
   const layer = L.tileLayer(url, { minZoom, maxZoom, maxNativeZoom: maxZoom, opacity: 1 });
@@ -773,12 +798,14 @@ function updatePreviewLayer() {
   updateMapStatus();
 }
 
-// ---------- couches (une par année) ----------
+// ---------- couches (par année, par sport, nouveaux chemins) ----------
 
 function layerName(l) {
   if (l.kind === "all") return t("layers.all");
-  if (l.kind === "current") return t("layers.current", { year: l.year });
-  return String(l.year);
+  if (l.kind === "current") return t("layers.current", { year: l.key });
+  if (l.kind === "sport") return t(`sport.${l.key}`);
+  if (l.kind === "new") return t("layers.new", { year: state.layers.data.current_year });
+  return String(l.key);
 }
 
 async function loadLayers(refreshTiles = false) {
@@ -810,18 +837,20 @@ function layerRow(d, l) {
     colors = `<div class="layer-gradient"><span class="swatch-bar wide"><span style="background: ${gradientCss(d.color_gradient)}"></span></span>
       <button type="button" class="btn ghost small" data-goto="render">${t("layers.edit_in_render")}</button></div>`;
   } else {
-    const attrs = (preset) => `data-year="${l.year}" data-preset="${preset}"`;
-    const chips = [swatch(d.color_gradient, t("layers.same_as_all"), !l.gradient, attrs(""))]
+    const attrs = (preset) => `data-key="${l.key}" data-preset="${preset}"`;
+    // les nouveaux chemins ont toujours leur propre dégradé, pour ressortir sur les autres
+    const chips = (l.kind === "new" ? [] : [swatch(d.color_gradient, t("layers.same_as_all"), !l.gradient, attrs(""))])
       .concat(Object.entries(d.presets).map(([id, stops]) => swatch(stops, presetName(id), l.gradient === id, attrs(id))));
     colors = `<div class="swatches">${chips.join("")}</div>
       <div class="muted small">${t("layers.gradient")} <strong>${esc(l.gradient ? presetName(l.gradient) : t("layers.same_as_all"))}</strong></div>`;
   }
-  const hint = l.kind === "current" ? `<p class="muted small">${t("layers.current_hint", { year: l.year })}</p>` : "";
+  const hints = { current: () => t("layers.current_hint", { year: l.key }), new: () => t("layers.new_hint") };
+  const hint = hints[l.kind] ? `<p class="muted small">${hints[l.kind]()}</p>` : "";
   return `<div class="layer-row ${selected ? "selected" : ""}" data-layer="${esc(l.id)}">
     <div class="layer-head">
       <label class="layer-pick"><input type="radio" name="layer-pick" value="${esc(l.id)}" ${selected ? "checked" : ""}>
         <strong>${esc(layerName(l))}</strong></label>
-      <span class="muted small">${t("layers.files", { n: fmtNum(l.files), count: l.files })}</span>
+      <span class="muted small">${l.files == null ? "" : t("layers.files", { n: fmtNum(l.files), count: l.files })}</span>
       <code>${esc(l.id)}</code>
     </div>${hint}${colors}</div>`;
 }
@@ -834,19 +863,20 @@ function selectLayer(id) {
 }
 
 $("#layers-list").addEventListener("click", (e) => {
-  const chip = e.target.closest(".swatch[data-year]");
-  if (chip) return setYearGradient(chip.dataset.year, chip.dataset.preset || null);
+  const chip = e.target.closest(".swatch[data-key]");
+  if (chip) return setLayerGradient(chip.dataset.key, chip.dataset.preset || null);
   const row = e.target.closest(".layer-row");
   if (row && !e.target.closest("button, a")) selectLayer(row.dataset.layer);
 });
 
-async function setYearGradient(year, preset) {
+async function setLayerGradient(key, preset) {
   try {
-    const r = await api("/admin/api/layers/gradients", { method: "PUT", body: { [year]: preset } });
+    const r = await api("/admin/api/layers/gradients", { method: "PUT", body: { [key]: preset } });
     state.layers.data = r;
     renderLayers();
     const name = preset ? presetName(preset) : t("layers.same_as_all");
-    toast(r.job ? t("layers.gradient_saved", { year, name }) : t("layers.gradient_unchanged", { year, name }), "ok");
+    const layer = layerName(r.layers.find((l) => String(l.key) === key && l.kind !== "current"));
+    toast(r.job ? t("layers.gradient_saved", { layer, name }) : t("layers.gradient_unchanged", { layer, name }), "ok");
     poll();
   } catch (err) { toast(err.message, "err"); }
 }
@@ -854,15 +884,19 @@ async function setYearGradient(year, preset) {
 function renderSyntax() {
   const d = state.layers.data;
   const l = d.layers.find((x) => x.id === state.layers.selected);
-  const xyz = `${d.base_url}/wmts/1.0.0/${l.id}/default/GoogleMapsCompatible/{z}/{y}/{x}.png`;
+  const xyz = `${d.base_url}/tiles/${l.id}/{z}/{x}/{y}.png`;
+  const hd = `${d.base_url}/tiles/${l.id}/{z}/{x}/{y}@2x.png`;
+  const rest = `${d.base_url}/wmts/1.0.0/${l.id}/default/GoogleMapsCompatible/{z}/{y}/{x}.png`;
   const caps = `${d.base_url}/wmts?SERVICE=WMTS&REQUEST=GetCapabilities`;
   const kvp = `${d.base_url}/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=${l.id}&STYLE=default`
     + `&TILEMATRIXSET=GoogleMapsCompatible&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&FORMAT=image/png`;
-  const leaflet = `L.tileLayer('${xyz}', {\n  minZoom: ${d.zoom[0]}, maxZoom: ${d.zoom[1]}, opacity: 0.85\n}).addTo(map);`;
+  const leaflet = `L.tileLayer('${xyz.replace("{y}", "{y}{r}")}', {\n  minZoom: ${d.zoom[0]}, maxZoom: ${d.zoom[1]}, opacity: 0.85\n}).addTo(map);`;
   $("#layer-syntax").innerHTML = `
     <p class="small">${t("layers.syntax_for", { name: esc(layerName(l)), id: esc(l.id) })}</p>
     ${snippet(t("layers.syn_xyz"), xyz, t("layers.syn_xyz_hint"))}
+    ${snippet(t("layers.syn_hd"), hd, t("layers.syn_hd_hint"))}
     ${snippet(t("layers.syn_caps"), caps, t("layers.syn_caps_hint", { id: esc(l.id) }))}
+    ${snippet(t("layers.syn_rest"), rest, t("layers.syn_rest_hint"))}
     ${snippet(t("layers.syn_kvp"), kvp)}
     ${snippet("Leaflet", leaflet)}
     <p class="muted small">${t("layers.syn_names", { layer: esc(d.layer), year: d.current_year })}</p>`;
@@ -919,9 +953,138 @@ function updateLayersMap() {
   const l = d.layers.find((x) => x.id === state.layers.selected);
   $("#layer-map-title").textContent = `${t("map.title")} — ${layerName(l)}`;
   if (state.layers.tiles) map.removeLayer(state.layers.tiles);
-  const url = `/wmts/1.0.0/${encodeURIComponent(l.id)}/default/GoogleMapsCompatible/{z}/{y}/{x}.png?t=${state.layers.stamp}`;
+  const url = tileUrl(l.id, state.layers.stamp);
   state.layers.tiles = L.tileLayer(url, { minZoom: d.zoom[0], maxZoom: d.zoom[1], maxNativeZoom: d.zoom[1] }).addTo(map);
 }
+
+// ---------- confidentialité ----------
+
+async function loadPrivacy() {
+  try { state.privacy.data = await api("/admin/api/privacy"); }
+  catch (err) { return toast(err.message, "err"); }
+  renderAccess();
+  initZonesMap();
+  if (!state.privacy.dirty) revertZones();
+}
+
+function renderAccess() {
+  const d = state.privacy.data;
+  const status = d.protected
+    ? `<p><span class="badge ok">${t("privacy.protected")}</span> ${t("privacy.protected_desc")}</p>`
+    : `<p><span class="badge warn">${t("privacy.public")}</span> ${t("privacy.public_desc")}</p>`;
+  const buttons = d.from_env ? `<p class="muted small">${t("privacy.from_env")}</p>`
+    : d.protected ? `<button type="button" class="btn" data-protect="1">${t("privacy.renew")}</button>
+        <button type="button" class="btn ghost" data-protect="0">${t("privacy.unprotect")}</button>`
+      : `<button type="button" class="btn primary" data-protect="1">${t("privacy.protect")}</button>`;
+  $("#privacy-access").innerHTML = `${status}
+    ${snippet(t("privacy.map_url"), d.map_url, d.protected ? t("privacy.map_url_hint") : "")}
+    <div class="row gap wrap">${buttons}</div>`;
+}
+
+$("#privacy-access").addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-protect]");
+  if (!btn) return;
+  const on = btn.dataset.protect === "1";
+  const kind = !on ? "unprotect" : state.privacy.data.protected ? "renew" : "protect";
+  if (!await confirmDialog(t(`privacy.${kind}`), t(`privacy.${kind}_confirm`))) return;
+  try {
+    state.privacy.data = await api("/admin/api/privacy/token", { method: "POST", body: { protected: on } });
+    renderAccess();
+    toast(t("privacy.access_saved"), "ok");
+    await poll();
+    refreshZonesTiles();
+    updatePreviewLayer();  // l'adresse des tuiles publiées a changé
+  } catch (err) { toast(err.message, "err"); }
+});
+
+function initZonesMap() {
+  const p = state.privacy;
+  if (typeof L === "undefined") {
+    $("#zones-map").innerHTML = `<div class="notice warn" style="margin:12px">${t("map.no_leaflet")}</div>`;
+    return;
+  }
+  if (p.map) { setTimeout(() => p.map.invalidateSize(), 50); return; }
+  p.map = L.map("zones-map", { minZoom: 2, maxZoom: 18 });
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>', maxZoom: 19,
+  }).addTo(p.map);
+  const b = p.data.bounds;
+  if (p.data.zones.length) p.map.setView([p.data.zones[0].lat, p.data.zones[0].lon], 14);
+  else if (b) p.map.fitBounds([[b[1], b[0]], [b[3], b[2]]]);
+  else p.map.setView([46.6, 2.4], 6);
+  p.shapes = L.layerGroup().addTo(p.map);
+  p.map.on("click", (e) => {
+    const { lat, lng } = e.latlng.wrap();
+    p.zones.push({ name: "", lat: Number(lat.toFixed(6)), lon: Number(lng.toFixed(6)), radius_m: 300 });
+    p.dirty = true;
+    renderZones();
+  });
+  refreshZonesTiles();
+}
+
+function refreshZonesTiles() {
+  const p = state.privacy;
+  if (!p.map || !state.status) return;
+  if (p.tiles) p.map.removeLayer(p.tiles);
+  const { layer, zoom } = state.status.service;
+  p.tiles = L.tileLayer(tileUrl(layer, Date.now()), { minZoom: zoom[0], maxNativeZoom: zoom[1] }).addTo(p.map);
+}
+
+function revertZones() {
+  state.privacy.zones = state.privacy.data.zones.map((z) => ({ ...z }));
+  state.privacy.dirty = false;
+  showError($("#zones-error"), null);
+  renderZones();
+}
+$("#zones-revert").addEventListener("click", revertZones);
+
+function renderZones() {
+  const p = state.privacy;
+  $("#zones-list").innerHTML = p.zones.map((z, i) => `
+    <div class="zone-row" data-i="${i}">
+      <input type="text" data-k="name" maxlength="60" value="${esc(z.name)}" placeholder="${t("privacy.zone_name")}" aria-label="${t("privacy.zone_name")}">
+      <label class="zone-radius"><input type="number" data-k="radius_m" min="50" max="5000" step="50" value="${z.radius_m}" aria-label="${t("privacy.zone_radius")}"> m</label>
+      <button type="button" class="btn ghost small" data-k="show">${t("privacy.zone_show")}</button>
+      <button type="button" class="btn ghost small" data-k="del" title="${t("render.stop_del")}" aria-label="${t("render.stop_del")}">✕</button>
+    </div>`).join("") || `<div class="empty">${t("privacy.no_zone")}</div>`;
+  drawZones();
+}
+
+function drawZones() {
+  const p = state.privacy;
+  if (!p.shapes) return;
+  p.shapes.clearLayers();
+  p.zones.forEach((z) => L.circle([z.lat, z.lon], { radius: z.radius_m, color: "#c43131", weight: 2, interactive: false }).addTo(p.shapes));
+}
+
+$("#zones-list").addEventListener("input", (e) => {
+  const zone = state.privacy.zones[Number(e.target.closest(".zone-row").dataset.i)];
+  zone[e.target.dataset.k] = e.target.dataset.k === "radius_m" ? Number(e.target.value) : e.target.value;
+  state.privacy.dirty = true;
+  drawZones();
+});
+$("#zones-list").addEventListener("click", (e) => {
+  const row = e.target.closest(".zone-row");
+  if (!row) return;
+  const i = Number(row.dataset.i);
+  const zone = state.privacy.zones[i];
+  if (e.target.dataset.k === "show" && state.privacy.map) state.privacy.map.setView([zone.lat, zone.lon], 15);
+  if (e.target.dataset.k === "del") {
+    state.privacy.zones.splice(i, 1);
+    state.privacy.dirty = true;
+    renderZones();
+  }
+});
+$("#zones-save").addEventListener("click", async () => {
+  try {
+    const r = await api("/admin/api/privacy/zones", { method: "PUT", body: state.privacy.zones });
+    state.privacy.data = r;
+    revertZones();
+    toast(r.job ? t("privacy.zones_saved") : t("privacy.zones_unchanged"), "ok");
+    await poll();
+    refreshZonesTiles();
+  } catch (err) { showError($("#zones-error"), err); }
+});
 
 // ---------- journal ----------
 
@@ -963,5 +1126,5 @@ applyTranslations();
 window.selectTab = selectTab;
 const initialTab = location.hash.slice(1);
 checkSession().then(() => {
-  if (["dashboard", "garmin", "data", "render", "layers", "logs"].includes(initialTab)) selectTab(initialTab);
+  if (["dashboard", "garmin", "data", "render", "layers", "privacy", "logs"].includes(initialTab)) selectTab(initialTab);
 }).catch((err) => toast(err.message, "err"));

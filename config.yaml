@@ -19,6 +19,9 @@ ingest:
                                 # rendu identique). 0 = garder tous les points. Après un changement :
                                 # « Réindexer tout » pour l'appliquer aux traces déjà importées.
 
+  skip_duplicates: true         # une même sortie présente deux fois (export Garmin + export Strava) ne compte
+                                # qu'une fois : même départ (30 s, 300 m) et même longueur (5 %)
+
 performance:
   render_workers: 0             # processus de rendu pour les gros recalculs (réindexation, nouveaux réglages,
                                 # premier import) : 0 = automatique (cœurs disponibles, 4 au plus, et pas plus
@@ -36,18 +39,22 @@ color_gradient:
   - [0.85, [190, 235, 255, 245]]
   - [1.00, [255, 255, 255, 255]]
 
-# Dégradé de chaque couche annuelle (heatmap-2024...), parmi les modèles : ice, fire, orange,
-# green, violet, viridis, white, graphite. Une année absente reprend color_gradient.
+# Dégradé de chaque couche (année, sport : run, trail, ride, hike, snow, water, ou new pour les
+# nouveaux chemins), parmi les modèles : ice, fire, orange,
+# green, violet, viridis, white, graphite. Une couche absente reprend
+# color_gradient (fire pour les nouveaux chemins).
 # Plus simple : le choisir d'un clic dans l'onglet « Couches » de l'admin.
 year_gradients: {}
 #  2024: fire
 #  2025: green
+#  trail: orange
 
 server:
   # URL publique par laquelle ton NAS sera joignable (utilisée dans le GetCapabilities)
   base_url: "http://ton-nas:8088"
   layer_name: "heatmap"
   layer_title: "Heatmap GPX"
+  tile_cache_seconds: 300           # durée pendant laquelle un client garde une tuile sans la redemander (0 = jamais)
 
 garmin:
   enabled: false                    # passe à true pour activer la synchronisation Garmin Connect

@@ -46,20 +46,12 @@ Keep the point arrays in `.npy` files opened with `mmap_mode`, so the OS can pag
 
 ## Features
 
-### Filter by activity type
-Year layers now exist (`heatmap-2024`, `heatmap-current`); activity types could follow the same model (`heatmap-run`, `heatmap-ride`…).
-- Requires storing each activity's type (Garmin provides it; GPX `<type>` otherwise).
-- Combining year and type would multiply the layers: better rendered on demand with a cache, which also allows free date ranges.
+### Combined filters
+Year and sport layers exist separately; combining them (`heatmap-2024-run`) would multiply the layers: better rendered on demand with a cache, as `@2x` tiles now are, which also allows free date ranges.
 - A per-layer render setting (line width, saturation) could follow: today only the gradient differs between layers.
 
-### Privacy zones
-Hide points within a radius of chosen places (home, work) before rendering — important as soon as the map is shared.
-
-### Public map page
-A `/map` page with the basemap, year/sport selection and a shareable link; today viewing needs a GIS client or the admin.
-
 ### Statistics
-Distance per year and per sport, "new roads this year", streaks.
+Distance per year and per sport, kilometers of new paths, streaks.
 
 ### More import formats
 FIT files (native watch format, more precise than GPX), Strava bulk export (zip), TCX and KML.
@@ -71,12 +63,9 @@ The admin is translated client-side; error messages coming from the server (vali
 
 - **Timelapse**: the heatmap building up month after month, exported as GIF or MP4 (filter tracks by date, render one frame per month).
 - **Recency coloring**: recent tracks bright, older ones fading.
-- **New territory**: roads ridden for the first time this month in a distinct color.
 - **Explored squares**: count the visited cells of a grid (e.g. zoom-14 tiles) and the largest fully covered square — a classic exploration challenge, and the tile machinery is already there.
 - **Poster export**: a high-resolution render of an area on a sober basemap, ready to print.
 
 ## Operations
 
-- `HEALTHCHECK` in the Dockerfile, so Synology / Portainer show the service health.
-- Optional token on tiles, to expose the map on the internet without making it public.
 - CI runs on `ubuntu-latest`; pin `ubuntu-24.04` if the Ubuntu 26 migration ever causes trouble.

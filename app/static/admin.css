@@ -341,3 +341,11 @@ main { max-width: 1280px; margin: 0 auto; padding: 20px; }
   .log-line .src { display: none; }
   .settings-grid.two { grid-template-columns: 1fr 1fr; }
 }
+
+/* zones masquées */
+.zone-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.zone-row input[type=text] { flex: 1 1 140px; min-width: 0; }
+.zone-radius { display: flex; align-items: center; gap: 6px; }
+.zone-radius input { width: 90px; }
+#zones-map { cursor: crosshair; }
+#dash-notices .notice:last-child { margin-bottom: 0; }

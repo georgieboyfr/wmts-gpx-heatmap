@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Heatmap</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="/admin/static/map.css">
+</head>
+<body>
+<div id="map"></div>
+<form id="panel" class="panel">
+  <label><span id="layer-label">Couche</span><select id="layer"></select></label>
+  <label id="new-row" class="check" hidden><input type="checkbox" id="overlay-new"> <span id="new-label"></span></label>
+  <label class="check"><input type="checkbox" id="dark"> <span id="dark-label">Fond sombre</span></label>
+</form>
+<p id="message" class="message" role="status" hidden></p>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="/admin/static/map.js"></script>
+</body>
+</html>

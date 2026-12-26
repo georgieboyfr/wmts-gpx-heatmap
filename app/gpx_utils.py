@@ -5,9 +5,14 @@ On ne renvoie plus des points "à plat" : chaque segment garde ses points
 dans l'ordre, pour pouvoir être dessiné comme une ligne continue plutôt que
 d'accumuler point par point.
 """
+import math
 import os
+from dataclasses import dataclass
+from typing import Optional
 
 import gpxpy
+
+from . import sports
 
 MIN_YEAR, MAX_YEAR = 1980, 2200  # en dehors : date manifestement fausse, ignorée
 
@@ -27,15 +32,53 @@ def _read(path):
         return gpxpy.parse(f)
 
 
-def _activity_year(gpx) -> int:
-    """Année de l'activité : celle du premier point horodaté, sinon la date des
-    métadonnées du fichier. 0 si le fichier n'est pas daté."""
+@dataclass(frozen=True)
+class Activity:
+    """Ce qui range une activité dans ses couches et permet de reconnaître un doublon."""
+    year: int  # 0 si le fichier n'est pas daté
+    sport: str  # famille de sport (voir sports.py), "" si inconnue
+    start_ts: Optional[float]
+    start: Optional[tuple]  # (lat, lon) du premier point
+    length_m: float
+
+
+def _start_time(gpx):
+    """Heure du premier point horodaté, sinon celle des métadonnées du fichier (None si le
+    fichier n'est pas daté ou l'est manifestement mal)."""
     times = (p.time for track in gpx.tracks for seg in track.segments for p in seg.points)
     times = (t for t in times if t is not None)
     first = next(times, None) or next((p.time for r in gpx.routes for p in r.points if p.time), None) or gpx.time
     if first is None or not MIN_YEAR <= first.year <= MAX_YEAR:
-        return 0
-    return first.year
+        return None
+    return first
+
+
+def _length_m(segments):
+    total = 0.0
+    for seg in segments:
+        for (lat1, lon1), (lat2, lon2) in zip(seg, seg[1:]):
+            kx = 111_320.0 * math.cos(math.radians(lat1))
+            total += math.hypot((lon2 - lon1) * kx, (lat2 - lat1) * 110_574.0)
+    return total
+
+
+def _describe(gpx, segments) -> Activity:
+    first = _start_time(gpx)
+    sport = next((s for s in (sports.classify(t.type) for t in gpx.tracks) if s), "")
+    return Activity(first.year if first else 0, sport, first.timestamp() if first else None,
+                    segments[0][0] if segments else None, _length_m(segments))
+
+
+def _segments(gpx):
+    lines = [seg.points for track in gpx.tracks for seg in track.segments] + [r.points for r in gpx.routes]
+    return [[(p.latitude, p.longitude) for p in pts] for pts in lines if pts]
+
+
+def parse_activity(path: str):
+    """Retourne (segments, waypoints, Activity), voir parse_gpx."""
+    gpx = _read(path)
+    segments = _segments(gpx)
+    return segments, [(wp.latitude, wp.longitude) for wp in gpx.waypoints], _describe(gpx, segments)
 
 
 def parse_gpx(path: str):
@@ -45,20 +88,8 @@ def parse_gpx(path: str):
     waypoints : liste de (lat, lon) isolés.
     année : année de l'activité, 0 si le fichier n'est pas daté.
     """
-    gpx = _read(path)
-    segments = []
-    for track in gpx.tracks:
-        for seg in track.segments:
-            pts = [(p.latitude, p.longitude) for p in seg.points]
-            if pts:
-                segments.append(pts)
-    for route in gpx.routes:
-        pts = [(p.latitude, p.longitude) for p in route.points]
-        if pts:
-            segments.append(pts)
-
-    waypoints = [(wp.latitude, wp.longitude) for wp in gpx.waypoints]
-    return segments, waypoints, _activity_year(gpx)
+    segments, waypoints, activity = parse_activity(path)
+    return segments, waypoints, activity.year
 
 
 def parse_gpx_segments(path: str):
@@ -67,6 +98,11 @@ def parse_gpx_segments(path: str):
     return segments, waypoints
 
 
+def read_activity(path: str) -> Activity:
+    """Date, sport et mesures d'un fichier GPX, sans garder ses points."""
+    return parse_activity(path)[2]
+
+
 def read_year(path: str) -> int:
     """Année de l'activité d'un fichier GPX (0 si non daté)."""
-    return _activity_year(_read(path))
+    return read_activity(path).year

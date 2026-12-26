@@ -21,21 +21,22 @@ def make_config(tmp_path, **render):
     }
 
 
-def write_gpx(path, *segments, waypoints=(), time=None):
+def write_gpx(path, *segments, waypoints=(), time=None, sport=None):
     """Écrit un GPX ; chaque segment est une liste de (lat, lon), chaque point horodaté
-    `time` (ex : "2024-05-01T08:00:00Z") s'il est donné. Change le mtime à chaque
+    `time` (ex : "2024-05-01T08:00:00Z") s'il est donné, `sport` est le type de la trace. Change le mtime à chaque
     réécriture, même sur un système de fichiers à résolution grossière."""
     stamp = f"<time>{time}</time>" if time else ""
     trksegs = "".join(
         "<trkseg>" + "".join(f'<trkpt lat="{lat}" lon="{lon}">{stamp}</trkpt>' for lat, lon in seg) + "</trkseg>"
         for seg in segments
     )
+    kind = f"<type>{sport}</type>" if sport else ""
     wpts = "".join(f'<wpt lat="{lat}" lon="{lon}"></wpt>' for lat, lon in waypoints)
     previous = os.stat(path).st_mtime if os.path.exists(path) else None
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         f'<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="test" '
-        f'xmlns="http://www.topografix.com/GPX/1/1">{wpts}<trk>{trksegs}</trk></gpx>',
+        f'xmlns="http://www.topografix.com/GPX/1/1">{wpts}<trk>{kind}{trksegs}</trk></gpx>',
         encoding="utf-8",
     )
     if previous is not None:

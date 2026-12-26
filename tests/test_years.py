@@ -70,7 +70,7 @@ def test_year_gradient_only_rerenders_that_year(engine, two_years):
     glob_before = engine.get_tile_path(14, TILE.x, TILE.y).read_bytes()
     other_before = engine.get_tile_path(14, OTHER.x, OTHER.y, 2025).read_bytes()
     assert engine.set_year_gradients({"2024": "fire"}) == {2024}
-    engine.rerender_all(years=[2024], include_global=False)
+    engine.rerender_all(layers=[2024], include_global=False)
     fire = rgba(engine.get_tile_path(14, TILE.x, TILE.y, 2024))
     peak = fire[..., 3].argmax()
     r, g, b = fire.reshape(-1, 4)[peak][:3]
@@ -95,13 +95,13 @@ def test_backfill_years_of_an_older_database(config, gpx_dir, two_years, engine)
 
     reopened = HeatmapEngine(config)
     try:
-        assert reopened.needs_year_backfill() and reopened.pts.years() == []
-        assert reopened.backfill_years() == 2
-        assert not reopened.needs_year_backfill()
+        assert reopened.needs_backfill() and reopened.pts.years() == []
+        assert reopened.backfill_activities() == 2
+        assert not reopened.needs_backfill()
         assert reopened.pts.years() == [2024, 2025]
         assert reopened.get_tile_path(14, TILE.x, TILE.y, 2024)
         assert reopened.get_tile_path(14, OTHER.x, OTHER.y, 2025)
-        assert reopened.backfill_years() == 0
+        assert reopened.backfill_activities() == 0
     finally:
         reopened.close()
     rows = sqlite3.connect(config["paths"]["db"]).execute("SELECT year FROM ingested_files ORDER BY year").fetchall()

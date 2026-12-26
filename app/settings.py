@@ -15,6 +15,7 @@ from pathlib import Path
 
 import yaml
 
+from . import privacy
 from .gradients import validate_year_gradients
 
 log = logging.getLogger("settings")
@@ -88,6 +89,7 @@ class Settings:
         cfg["garmin"] = {**GARMIN_DEFAULTS, **(cfg.get("garmin") or {}), **ov.get("garmin", {})}
         years = {**self._base_year_gradients(), **ov.get("year_gradients", {})}
         cfg["year_gradients"] = {y: p for y, p in years.items() if p}
+        cfg["privacy_zones"] = ov.get("privacy_zones", [])
         return cfg
 
     def _base_year_gradients(self) -> dict:
@@ -104,6 +106,27 @@ class Settings:
             self._overrides.pop("year_gradients", None)
             if diff:
                 self._overrides["year_gradients"] = dict(sorted(diff.items()))
+            self._save()
+
+    def set_zones(self, zones: list) -> list:
+        """Zones de confidentialité : dans ce fichier seulement, jamais dans config.yaml (qui
+        se partage plus facilement qu'on ne croit)."""
+        with self._lock:
+            zones = privacy.validate_zones(zones, self._overrides.get("privacy_zones", []))
+            self._overrides["privacy_zones"] = zones
+            self._save()
+        return zones
+
+    @property
+    def map_token(self):
+        with self._lock:
+            return self._overrides.get("map_token") or ""
+
+    def set_map_token(self, token: str):
+        with self._lock:
+            self._overrides.pop("map_token", None)
+            if token:
+                self._overrides["map_token"] = token
             self._save()
 
     def overrides(self) -> dict:

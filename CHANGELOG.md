@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.2.0 — unreleased
+
+### Fixes
+- **Garmin sync could leave permanent gaps**: it stopped after 20 known activities, even when an earlier sync had been interrupted before the end of the history, when a download had failed, or when the history depth had been increased. It now stops early only once the whole history has been walked through, and failed downloads are retried.
+- **Tracks without tiles after a restart during an import**: tiles still to compute are now recorded together with the tracks and finished later. An interrupted full recompute is resumed at startup too.
+- `GetCapabilities` announced the example address (`http://ton-nas:8088`) when `BASE_URL` was not set: the address of the request is used instead, and the admin says so.
+
+### Privacy
+- **Access token** for the map and its tiles, in the address (`/t/<token>/...`) so that any map app can use it. Set from the admin or with `MAP_TOKEN`; off by default, existing addresses keep working.
+- **Hidden zones** (home, work...): tracks are removed from every layer before rendering, in a hole shifted and larger than the zone.
+
+### Features
+- **One heatmap per sport**: `heatmap-run`, `-trail`, `-ride`, `-hike`, `-snow`, `-water`.
+- **New paths**: `heatmap-new`, what was covered this year and never before.
+- **Map page** (`/map`): layers, new paths overlay, dark basemap, shareable view.
+- **XYZ addresses** (`/tiles/<layer>/{z}/{x}/{y}.png`), **512 px tiles** (`@2x`, computed on demand) and TileJSON.
+- **Duplicates**: an activity present twice (Garmin and Strava exports) counts once. If the kept file is removed, the other takes over. `ingest.skip_duplicates: false` disables it.
+
+### Changes
+- Tiles are cached 5 minutes by clients before being revalidated (`server.tile_cache_seconds`).
+- `/admin/api/layers` returns `key` instead of `year`.
+
+### Upgrading
+- Activities already imported are read again once at the first startup (*Reading activity dates and sports* task), duplicates are dropped and the new layers computed. Sport layers take about as much disk space again as the all-years layer.
+- Run *Recompute tiles* once, to restore tiles an earlier version may have lost.
+- The next Garmin sync walks through the whole history: activities whose `.gpx` was deleted by hand are downloaded again.
+
 ## 1.1.0 — 2026-11-20
 
 ### Features

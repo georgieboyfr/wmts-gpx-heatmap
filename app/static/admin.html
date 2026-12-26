@@ -45,12 +45,14 @@
       <button role="tab" data-tab="data" data-i18n="tab.data">Données</button>
       <button role="tab" data-tab="render" data-i18n="tab.render">Rendu</button>
       <button role="tab" data-tab="layers" data-i18n="tab.layers">Couches</button>
+      <button role="tab" data-tab="privacy" data-i18n="tab.privacy">Confidentialité</button>
       <button role="tab" data-tab="logs" data-i18n="tab.logs">Journal</button>
     </nav>
     <div class="topbar-actions">
       <div class="lang-switch" role="group" aria-label="Langue / Language">
         <button type="button" data-lang="fr">FR</button><button type="button" data-lang="en">EN</button>
       </div>
+      <a id="map-link" class="btn ghost small" target="_blank" rel="noopener" data-i18n="top.map">Carte</a>
       <a id="caps-link" class="btn ghost small" target="_blank" rel="noopener">GetCapabilities</a>
       <button id="logout-btn" class="btn ghost small" data-i18n="top.logout">Déconnexion</button>
     </div>
@@ -59,6 +61,7 @@
   <main>
     <!-- ----- Tableau de bord ----- -->
     <section class="tab-panel" data-panel="dashboard">
+      <div id="dash-notices"></div>
       <div class="stats-grid" id="stats-grid"></div>
 
       <div class="grid-2">
@@ -210,6 +213,7 @@
               <option value="all" data-i18n="data.filter.all">Tous</option>
               <option value="ok" data-i18n="data.filter.ok">Importés</option>
               <option value="failed" data-i18n="data.filter.failed">En erreur</option>
+              <option value="duplicate" data-i18n="data.filter.duplicate">Doublons</option>
               <option value="legacy" data-i18n="data.filter.legacy">Ancienne version</option>
             </select>
             <button class="btn" id="retry-all-btn" hidden data-i18n="data.retry_all_short">Réessayer les fichiers en erreur</button>
@@ -288,7 +292,7 @@
       <div class="layers-layout">
         <div class="card">
           <h2 data-i18n="layers.title">Couches publiées</h2>
-          <p class="muted small" data-i18n="layers.intro">Une heatmap pour toutes les années, une pour l'année en cours et une par année d'historique. Choisis le dégradé de chaque année d'un clic : seule cette année est recalculée.</p>
+          <p class="muted small" data-i18n="layers.intro">Une heatmap pour toutes les années, une par année, une par sport, et les nouveaux chemins de l'année. Choisis le dégradé de chaque couche d'un clic : seule cette couche est recalculée.</p>
           <div id="layers-notice"></div>
           <div id="layers-list" class="layers-list"></div>
         </div>
@@ -305,6 +309,31 @@
             <h2 data-i18n="layers.syntax">Syntaxe</h2>
             <div id="layer-syntax"></div>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ----- Confidentialité ----- -->
+    <section class="tab-panel" data-panel="privacy" hidden>
+      <div class="card">
+        <h2 data-i18n="privacy.access">Accès à la carte</h2>
+        <div id="privacy-access"></div>
+      </div>
+      <div class="layers-layout">
+        <div class="card">
+          <h2 data-i18n="privacy.zones">Zones masquées</h2>
+          <p class="muted small" data-i18n="privacy.zones_intro"></p>
+          <div id="zones-list"></div>
+          <p class="muted small" data-i18n="privacy.add_hint"></p>
+          <p id="zones-error" class="error-text" hidden></p>
+          <div class="row gap wrap">
+            <button class="btn primary" type="button" id="zones-save" data-i18n="gs.save">Enregistrer</button>
+            <button class="btn ghost" type="button" id="zones-revert" data-i18n="render.revert">Annuler les modifications</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="map-wrap"><div id="zones-map" class="layers-map"></div></div>
+          <p class="muted small" data-i18n="privacy.map_hint"></p>
         </div>
       </div>
     </section>

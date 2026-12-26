@@ -7,8 +7,11 @@ Built to run on modest hardware (a home NAS such as Synology, a Raspberry Pi...)
 ## Features
 
 - **One heatmap per year**: besides the all-years heatmap, one layer per year of history and one for the current year (`heatmap-current`, which follows the calendar on its own). Each year gets its color gradient in one click among ready-made presets.
+- **One heatmap per sport** (running, trail, cycling, hiking...) and a **new paths** layer: what you covered this year and never before.
+- **Private when you want it**: an access token in the map address, and hidden zones around home or work.
+- **Map page** (`/map`), ready for phones: no GIS client needed to look at your heatmap.
 - **Heatmap rendering** by accumulating tracks (each track is drawn as a line, not a point cloud), with a gaussian "glow" blur and a fully customizable color gradient.
-- **Automatic folder watching**: drop a `.gpx` file, it's on the map within seconds. Deleting or replacing a file removes or updates its track too.
+- **Automatic folder watching**: drop a `.gpx` file, it's on the map within seconds. Deleting or replacing a file removes or updates its track too. An activity present twice (Garmin and Strava exports) counts once.
 - **Optimized batch import**: files are always ingested in batches (at startup, and when many files land at once while running) — each affected tile is rendered once per batch, not once per file.
 - **Automatic Garmin Connect sync** (optional): fetches and ingests your activities with no manual step, with an automatic fallback to the TCX export when Garmin's GPX export is incomplete.
 - **Standard WMTS feed**: GetCapabilities + GetTile, both KVP and RESTful encodings, open CORS for web apps.
@@ -50,7 +53,7 @@ A ready-to-use image is published for Intel/AMD and ARM machines: **`ghcr.io/geo
 ```yaml
 services:
   wmts-gpx-heatmap:
-    image: ghcr.io/georgieboyfr/wmts-gpx-heatmap:1.1.0
+    image: ghcr.io/georgieboyfr/wmts-gpx-heatmap:1.2.0
     container_name: wmts-gpx-heatmap
     restart: unless-stopped
     user: "1000:1000"                    # owner of the data folders (`id` on the host; often 1026:100 on Synology)
@@ -85,7 +88,8 @@ Open **`http://<nas>:8088/admin`** and sign in with the `ADMIN_TOKEN` from `.env
 - **Garmin** — connect your account (email + password, then the **MFA code** if Garmin asks for one), see its status, last/next sync, sync now, disconnect. When connecting you choose whether the password is **remembered** (stored on the server, so the session can be renewed on its own) or **not** (recommended: only the session token is kept; reconnect from the admin if it ever expires). Auto-sync on/off, interval, history depth and batch size are editable live.
 - **Data** — drag & drop `.gpx` files to upload them; searchable list of imported files with their status, errors on unreadable files, and *Retry*.
 - **Render** — line width, blur, saturation, contrast, zoom range and color gradient (start from a preset in one click, then fine-tune it), with a **live preview map** computed on the fly from the form; *Apply* saves and recomputes every tile.
-- **Layers** — every published layer (all years, current year, one per year) with its number of activities, a map of its tiles, and its **URL syntax** ready to copy (tile URL, GetCapabilities, GetTile, Leaflet snippet). Click a gradient swatch to color a year: only that year is recomputed.
+- **Layers** — every published layer (all years, current year, one per year, one per sport, new paths) with its number of activities, a map of its tiles, and its **URL syntax** ready to copy (tile URL, GetCapabilities, GetTile, Leaflet snippet). Click a gradient swatch to color a layer: only that layer is recomputed.
+- **Privacy** — protect the map with a token, and hide zones (see *Privacy* below).
 - **Logs** — the application log, live, filterable by level.
 
 Settings changed in the admin are stored as overrides in `settings.json` next to the database (`/data/db`), on top of `config.yaml`; *Back to config.yaml* removes them. The map basemap of the Render tab is loaded from OpenStreetMap (internet access needed for it only).
@@ -97,8 +101,12 @@ Settings changed in the admin are stored as overrides in `settings.json` next to
 | `/wmts?SERVICE=WMTS&REQUEST=GetCapabilities` | GET | WMTS capabilities (feed this to QGIS, OpenLayers, etc.) |
 | `/wmts?SERVICE=WMTS&REQUEST=GetTile&LAYER=heatmap&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}` | GET | PNG tile, KVP encoding |
 | `/wmts/1.0.0/heatmap/default/GoogleMapsCompatible/{z}/{y}/{x}.png` | GET | PNG tile, RESTful encoding (works as a plain tile source in Leaflet/MapLibre) |
-| `/wmts/1.0.0/heatmap-current/default/GoogleMapsCompatible/{z}/{y}/{x}.png` | GET | Same, current year only (see *Layers per year* below) |
+| `/wmts/1.0.0/heatmap-current/default/GoogleMapsCompatible/{z}/{y}/{x}.png` | GET | Same, current year only (see *Layers* below) |
 | `/wmts/1.0.0/heatmap-2024/default/GoogleMapsCompatible/{z}/{y}/{x}.png` | GET | Same, a given year only |
+| `/tiles/heatmap/{z}/{x}/{y}.png` | GET | Same tiles in the usual XYZ order: the address for most mobile and web apps. Works with every layer name |
+| `/tiles/heatmap/{z}/{x}/{y}@2x.png` | GET | 512 px version, sharper on phones; computed on first request, then kept |
+| `/tiles/heatmap.json` | GET | TileJSON (address, zooms, bounds) |
+| `/map` | GET | Map page with layer selection; the address keeps the view, ready to share |
 | `/health` | GET | Confirms the service is up, returns the number of points currently in memory |
 | `/admin` | GET | Administration interface (see above) |
 
@@ -109,15 +117,17 @@ curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" http://<nas>:8088/admin/api
 
 Replace `<nas>` / the hostname and port with your own deployment in every example below.
 
-### Layers per year
+### Layers
 
-Three kinds of layers are published, all listed in `GetCapabilities` (`heatmap` is `server.layer_name`):
+These layers are published, all listed in `GetCapabilities` (`heatmap` is `server.layer_name`):
 
 | Layer | Content |
 |---|---|
 | `heatmap` | every activity, all years |
 | `heatmap-current` | the current year; moves on to the next year by itself on January 1st, so a map using it never needs updating |
 | `heatmap-2025`, `heatmap-2024`… | one layer per year of history (only years with at least one activity) |
+| `heatmap-run`, `heatmap-trail`, `heatmap-ride`, `heatmap-hike`, `heatmap-snow`, `heatmap-water` | one layer per sport present, from the `<type>` of the GPX (Garmin and Strava both write it). An activity without a known type only shows in the other layers |
+| `heatmap-new` | paths covered this year that no earlier (or undated) activity passes within ~20-40 m of; meant to be laid over another layer |
 
 ```
 http://<nas>:8088/wmts/1.0.0/heatmap-current/default/GoogleMapsCompatible/{z}/{y}/{x}.png
@@ -128,9 +138,18 @@ http://<nas>:8088/wmts?SERVICE=WMTS&REQUEST=GetTile&LAYER=heatmap-2024&TILEMATRI
 The admin's **Layers** tab shows these URLs for each layer, ready to copy.
 
 - An activity's year is the date of its first GPS point (or the file's date when points have no time). GPX files without any date only appear in `heatmap`.
-- A new activity only recomputes its own year and the all-years layer: year layers cost about as much disk and CPU again as the all-years one, not one full rendering per year.
-- **Colors per year**: in the **Layers** tab, click one of the presets (Ice, Fire, Orange, Green, Violet, Viridis, White for a dark basemap, Graphite for a light one) or *Same as "All years"*. Line width, blur and saturation are shared by every layer. Choices can also be set in `config.yaml` (`year_gradients`, see below).
-- When upgrading from 1.0.8 or earlier, the year of activities already imported is read once at startup (*Reading activity dates* task); no reindex needed.
+- A new activity only recomputes its own year, its sport, the new paths around it and the all-years layer: year layers cost about as much disk and CPU again as the all-years one, and so do sport layers.
+- **Colors per layer**: in the **Layers** tab, click one of the presets (Ice, Fire, Orange, Green, Violet, Viridis, White for a dark basemap, Graphite for a light one) or *Same as "All years"*. Line width, blur and saturation are shared by every layer. Choices can also be set in `config.yaml` (`year_gradients`, see below).
+- When upgrading from 1.1.0 or earlier, the date and sport of activities already imported are read once at startup (*Reading activity dates and sports* task); no reindex needed.
+
+### Privacy
+
+By default, anyone who knows the address can read the map. If the service is reachable from the internet, use the admin's **Privacy** tab:
+
+- **Protect the map** adds a random token to every address: `https://heatmap.example.com/t/<token>/tiles/heatmap/{z}/{x}/{y}.png`, `/t/<token>/map`, `/t/<token>/wmts?...`. It works in any app that takes a tile address, since nothing else has to be sent. Addresses without the token then answer `403`; copy the new ones from the *Layers* tab. Changing the token revokes the old addresses at once. `MAP_TOKEN` in the environment sets a fixed one instead.
+- **Hidden zones** remove the tracks around chosen places from every layer *before* tiles are computed. The hole is shifted at random and larger than the zone, so that it does not point at its center. GPX files and the database keep the full tracks: removing the zone brings them back. Tiles of a new zone are erased immediately, then recomputed; a client may keep its own copy for up to 5 minutes (`tile_cache_seconds`).
+
+The token appears in the address, hence in the access logs of the container and of a reverse proxy: treat such an address like a password.
 
 ### Connecting from your client
 
@@ -138,7 +157,7 @@ The admin's **Layers** tab shows these URLs for each layer, ready to copy.
 
 **Leaflet**
 ```js
-L.tileLayer('http://<nas>:8088/wmts/1.0.0/heatmap/default/GoogleMapsCompatible/{z}/{y}/{x}.png', {
+L.tileLayer('http://<nas>:8088/tiles/heatmap/{z}/{x}/{y}{r}.png', {
   minZoom: 8, maxZoom: 16, opacity: 0.85
 }).addTo(map);
 ```
@@ -147,7 +166,7 @@ L.tileLayer('http://<nas>:8088/wmts/1.0.0/heatmap/default/GoogleMapsCompatible/{
 ```js
 map.addSource('heatmap', {
   type: 'raster',
-  tiles: ['http://<nas>:8088/wmts/1.0.0/heatmap/default/GoogleMapsCompatible/{z}/{y}/{x}.png'],
+  tiles: ['http://<nas>:8088/tiles/heatmap/{z}/{x}/{y}@2x.png'],   // 512 px images covering 256 px tiles
   tileSize: 256
 });
 map.addLayer({ id: 'heatmap-layer', type: 'raster', source: 'heatmap', paint: { 'raster-opacity': 0.85 } });
@@ -163,7 +182,7 @@ const caps = new WMTSCapabilities().read(await resp.text());
 const options = optionsFromCapabilities(caps, { layer: 'heatmap', matrixSet: 'GoogleMapsCompatible' });
 ```
 
-**Mobile apps** (Locus Map, OruxMaps, Gaia GPS, IGN Rando...): add a custom tile source using the RESTful URL template above (`{z}/{y}/{x}` — some apps expect `{x}/{y}` instead, check your app's convention).
+**Mobile apps** (Locus Map, OruxMaps, Gaia GPS, IGN Rando...): add a custom tile source (XYZ) with `http://<nas>:8088/tiles/heatmap/{z}/{x}/{y}.png`, or the `@2x` address if the app supports 512 px tiles.
 
 ## Configuration (`config.yaml`)
 
@@ -188,6 +207,8 @@ ingest:
   simplify_tolerance_m: 1.0   # track simplification on import: points closer than this to the simplified
                                # line are dropped (rendering unchanged); 0 = keep every point.
                                # Run "Reindex everything" afterwards to apply it to tracks already imported
+  skip_duplicates: true       # count an activity present twice only once: same start (30 s, 300 m) and same
+                               # length (5 %). Duplicates are listed in the admin's Data tab
 
 performance:
   render_workers: 0           # processes used for large recomputes (reindex, new render settings, first import):
@@ -202,14 +223,15 @@ color_gradient:                # [position 0-1, [R, G, B, Alpha]] - fully free g
   - [0.85, [190, 235, 255, 245]]
   - [1.00, [255, 255, 255, 255]]
 
-year_gradients:               # gradient of each year layer, among the presets: ice, fire, orange, green,
-  2024: fire                   # violet, viridis, white, graphite. A year not listed uses color_gradient.
+year_gradients:               # gradient of each layer (year, sport or `new`), among the presets: ice, fire, orange, green,
+  2024: fire                   # violet, viridis, white, graphite. A layer not listed uses color_gradient.
   2025: green                  # Usually chosen from the admin's Layers tab instead.
 
 server:
   base_url: "http://your-nas:8088"   # public URL used inside GetCapabilities
   layer_name: "heatmap"
   layer_title: "Heatmap GPX"
+  tile_cache_seconds: 300            # how long clients keep a tile before asking again (0 = always revalidate)
 
 garmin:
   enabled: false                    # true to enable Garmin Connect sync
@@ -250,6 +272,7 @@ The session token is stored in the `garmin_tokens` volume (a remembered password
 **Specific behaviors:**
 - Automatic fallback to the **TCX** export when Garmin's GPX export is empty (a metadata-only "shell" with no GPS points, which can happen even for a legitimate outdoor activity — a known Garmin quirk).
 - A corrupted GPX file or a GPS-less activity doesn't interrupt the rest of the batch; files already downloaded are ingested even if the sync stops on an error.
+- An interrupted sync resumes where it stopped: the early stop on known activities only applies once the whole history has been walked through. A failed download is retried at the next sync (once a day after 10 attempts).
 - Files are written atomically and ingested by the sync itself, in batches of `ingest_batch_size` (the watcher leaves them alone).
 - If the session expires (rare) and cannot be renewed on its own, the Garmin tab shows **Reconnection needed**: reconnect from there.
 
@@ -264,6 +287,7 @@ The session token is stored in the `garmin_tokens` volume (a remembered password
 
 ## Upgrading from an earlier version
 
+- **From 1.1.0 or earlier**: existing addresses keep working. Run *Recompute tiles* once: an earlier version stopped in the middle of an import may have left tracks without tiles. The first Garmin sync walks through the whole history to fill possible gaps; **Garmin activities whose `.gpx` you deleted by hand are downloaded again** if they are within the history depth.
 - **From 1.0.6 or earlier**: tracks imported before 1.0.7 are not simplified. Run *Reindex everything* once to simplify them too (memory and rendering time drop accordingly).
 - Switch the compose file to the published image (see *Installation*): replace `build: .` with `image: ghcr.io/georgieboyfr/wmts-gpx-heatmap:<version>`. If you had a customized `config.yaml`, keep mounting it (`./config.yaml:/config/config.yaml:ro`); otherwise set `BASE_URL`.
 - The container no longer runs as root. Either give the data folders to the default user (`sudo chown -R 1000:1000 /volume1/docker/wmts-gpx-heatmap`) or set `PUID`/`PGID` in `.env` to their current owner.
@@ -275,7 +299,7 @@ The session token is stored in the `garmin_tokens` volume (a remembered password
 
 - Point-to-tile filtering uses numpy, narrowed per parent tile at `min_zoom` (fast up to a few million points; beyond that, a real spatial index would be worth adding).
 - All points are kept in memory (12 bytes per point after simplification: ~20 MB for 5 years of activities from a GPS watch); peaks during import and startup stay within a few times that.
-- Tiles are not authenticated, and the admin only by a shared token over plain HTTP (the session cookie is marked `Secure` automatically behind HTTPS) — put this behind a reverse proxy with TLS and restricted access if exposed to the internet.
+- Tiles are public unless the map is protected (see *Privacy*), and the admin is only protected by a shared token over plain HTTP (the session cookie is marked `Secure` automatically behind HTTPS) — put this behind a reverse proxy with TLS and restricted access if exposed to the internet.
 - CORS is open to any origin (`*`), read-only — restrict `allow_origins` in `app/main.py` if the service leaves your local network.
 
 ## Contributing

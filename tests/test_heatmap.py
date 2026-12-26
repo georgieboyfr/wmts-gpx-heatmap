@@ -217,7 +217,7 @@ def test_preview_cache_is_bounded_in_bytes(engine, gpx_dir, monkeypatch):
     for lon in (2.05, 2.1, 2.15):
         tile = mercantile.tile(lon, LAT, 14)
         assert engine.render_preview(14, tile.x, tile.y, engine.params)
-        assert len(engine._preview_cache[1]) == 1
+        assert len(engine._preview_cache) == 1
 
 
 @pytest.mark.parametrize("width, sigma", [(2, 2), (3, 4), (6, 0)])

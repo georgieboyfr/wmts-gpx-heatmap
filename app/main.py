@@ -1,3 +1,4 @@
+import gzip
 import hashlib
 import hmac
 import io
@@ -145,6 +146,9 @@ def resume_interrupted():
         submit_rerender("Reprise du recalcul interrompu")
     elif layers:
         submit_layers_rerender(layers)
+    missing = [k for k in engine.missing_groups() if k not in (layers or [])] if layers is not None else []
+    if missing:
+        submit_layers_rerender(missing)
     if engine.pending_rerender.boxes:
         submit_zones()
 
@@ -340,7 +344,7 @@ def layer_key(name):
             return heatmap.current_year()
         if len(suffix) == 4 and suffix.isascii() and suffix.isdigit():
             return int(suffix)
-        if suffix in sports.SPORTS or suffix == gradients.NEW:
+        if suffix in sports.SPORTS or suffix in sports.GROUPS or suffix == gradients.NEW:
             return suffix
     return UNKNOWN
 
@@ -537,10 +541,23 @@ def map_page():
         "X-Robots-Tag": "noindex"})
 
 
+@app.get("/map/timeline/{year:int}.json")
+def map_timeline(year: int, request: Request):
+    """Traces d'une année, pour l'animer sur la carte."""
+    if year not in engine.pts.years():
+        raise HTTPException(404, "Aucune activité cette année-là")
+    content = json.dumps(engine.timeline(year), separators=(",", ":")).encode()
+    headers = {**tile_headers(), "Vary": "Accept-Encoding"}
+    if "gzip" in request.headers.get("accept-encoding", ""):
+        content = gzip.compress(content, 5)
+        headers["Content-Encoding"] = "gzip"
+    return Response(content=content, media_type="application/json", headers=headers)
+
+
 @app.get("/map.json")
 def map_info():
     return {"title": TITLE, "zoom": [engine.params.min_zoom, engine.params.max_zoom],
-            "bounds": engine.data_bounds(),
+            "bounds": engine.data_bounds(), "home": engine.home(), "groups": sports.GROUPS,
             "layers": [{"id": ident, "key": key, "kind": kind} for ident, _, key, kind in layers()]}
 
 
@@ -802,7 +819,7 @@ def api_layers(request: Request):
     out = []
     for ident, title, key, kind in layers():
         files = sum(counts.values()) if key is None else None if kind == "new" \
-            else by_sport.get(key, 0) if kind == "sport" else counts.get(key, 0)
+            else sum(by_sport.get(s, 0) for s in sports.GROUPS.get(key, (key,))) if kind == "sport" else counts.get(key, 0)
         out.append({"id": ident, "title": title, "key": key, "kind": kind, "files": files,
                     "gradient": engine.gradient_of(key) if key is not None else None})
     prefix = f"/t/{map_token()}" if map_token() else ""

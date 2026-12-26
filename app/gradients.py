@@ -6,7 +6,7 @@ pour la couche « toutes années »). Les noms affichés sont traduits côté ad
 Chaque dégradé suit la même rampe d'opacité que celui livré par défaut (transparent ->
 opaque), pour qu'un passage isolé ressorte autant avec l'un qu'avec l'autre.
 """
-from .sports import SPORTS
+from .sports import GROUPS, SPORTS
 
 NEW = "new"  # couche des nouveaux chemins de l'année
 DEFAULTS = {NEW: "fire"}  # dégradé d'une couche sans choix explicite (sinon : celui de la couche globale)
@@ -83,8 +83,8 @@ def validate_year_gradients(values) -> dict:
     out = {}
     for year, preset in values.items():
         y = str(year)
-        if not (y.isdigit() and len(y) == 4) and y not in SPORTS and y != NEW:
-            raise ValueError(f"couche invalide : {year} (année, {', '.join(SPORTS)} ou {NEW})")
+        if not (y.isdigit() and len(y) == 4) and y not in SPORTS and y not in GROUPS and y != NEW:
+            raise ValueError(f"couche invalide : {year} (année, {', '.join([*GROUPS, *SPORTS])} ou {NEW})")
         if preset in (None, ""):
             out[y] = None
         elif preset in PRESETS:

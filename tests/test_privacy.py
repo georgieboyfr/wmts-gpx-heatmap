@@ -134,7 +134,7 @@ def test_xyz_wmts_and_hd_tiles(client, track):  # noqa: F811
     assert client.get("/tiles/nope.json").status_code == 404
     assert client.get("/map").status_code == 200
     assert [lay["id"] for lay in client.get("/map.json").json()["layers"]] == [
-        "heatmap", "heatmap-current", "heatmap-2024", "heatmap-run"]
+        "heatmap", "heatmap-current", "heatmap-2024", "heatmap-foot", "heatmap-run"]
 
 
 def test_token_protects_everything_public(client, track):  # noqa: F811
@@ -142,7 +142,8 @@ def test_token_protects_everything_public(client, track):  # noqa: F811
     prefix = r["map_url"].removeprefix("http://testserver").removesuffix("/map")
     assert prefix.startswith("/t/") and len(prefix) > 20
     caps = "/wmts?REQUEST=GetCapabilities"
-    paths = [XYZ, XYZ.replace(".png", "@2x.png"), WMTS, caps, "/map", "/map.json", "/tiles/heatmap.json"]
+    paths = [XYZ, XYZ.replace(".png", "@2x.png"), WMTS, caps, "/map", "/map.json", "/tiles/heatmap.json",
+             "/map/timeline/2024.json"]
     for path in paths:
         assert client.get(path).status_code == 403, path
         assert client.get(prefix + path).status_code == 200, path
@@ -193,3 +194,18 @@ def test_example_base_url_is_replaced_by_the_request_address(main, client, monke
     monkeypatch.setattr(main, "BASE_URL_IS_PLACEHOLDER", False)
     monkeypatch.setattr(main, "BASE_URL", "https://carte.exemple.fr")
     assert "https://carte.exemple.fr/wmts/1.0.0/" in client.get("/wmts?REQUEST=GetCapabilities", headers=headers).text
+
+
+def test_timeline_route(client, track):  # noqa: F811
+    r = client.get("/map/timeline/2024.json")
+    assert r.headers["content-encoding"] == "gzip" and len(r.json()["tracks"]) == 1
+    assert client.get("/map/timeline/1999.json").status_code == 404
+
+
+def test_missing_foot_layer_is_computed_at_startup(main, client, track):  # noqa: F811
+    import shutil
+    shutil.rmtree(main.engine.layer_dir("foot"))
+    main.resume_interrupted()
+    job, = main.jobs.active("rerender-layers") or [main.jobs.get(1)]
+    assert job.wait(15) and job.status == "done"
+    assert client.get(XYZ.replace("heatmap", "heatmap-foot")).headers["etag"] != '"empty"'

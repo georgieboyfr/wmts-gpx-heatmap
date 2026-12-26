@@ -38,7 +38,7 @@ def test_classify(value, sport):
 def test_each_sport_has_its_own_layer(engine, gpx_dir):
     engine.bulk_ingest([write_gpx(gpx_dir / "a.gpx", A, time="2024-05-01T08:00:00Z", sport="trail_running"),
                         write_gpx(gpx_dir / "b.gpx", B, time="2024-05-02T08:00:00Z", sport="cycling")])
-    assert engine.layer_keys() == [2024, "trail", "ride"]
+    assert engine.layer_keys() == [2024, "foot", "trail", "ride"]
     assert engine.get_tile_path(14, TILE.x, TILE.y, "trail") and not engine.get_tile_path(14, TILE.x, TILE.y, "ride")
     assert engine.get_tile_path(14, OTHER.x, OTHER.y, "ride")
     assert engine.sport_stats() == {"trail": 1, "ride": 1}
@@ -232,3 +232,68 @@ def test_activity_description(tmp_path):
     a = read_activity(str(write_gpx(tmp_path / "a.gpx", A, time=T0, sport="hiking")))
     assert (a.year, a.sport, a.start) == (2024, "hike", A[0])
     assert a.length_m == pytest.approx(732, abs=5)
+
+
+# ---------- sports à pied réunis ----------
+
+def test_foot_layer_adds_up_every_sport_on_foot(tmp_path, gpx_dir):
+    sports = {"a": "running", "b": "trail_running", "c": "hiking", "d": "cycling"}
+    files = [write_gpx(gpx_dir / f"{n}.gpx", A, time=f"2024-05-0{i}T08:00:00Z", sport=s)
+             for i, (n, s) in enumerate(sports.items(), 1)]
+    engine = HeatmapEngine(make_config(tmp_path))
+    engine.bulk_ingest(files)
+    only_foot = HeatmapEngine(make_config(tmp_path / "x"))
+    only_foot.bulk_ingest(files[:3])
+    foot = engine.get_tile_path(14, TILE.x, TILE.y, "foot").read_bytes()
+    assert foot == only_foot.get_tile_path(14, TILE.x, TILE.y).read_bytes()  # trois passages, sans le vélo
+    assert foot != engine.get_tile_path(14, TILE.x, TILE.y, "run").read_bytes()
+    before = tiles(engine)
+    engine.rerender_all()
+    assert tiles(engine) == before
+    only_foot.close()
+    engine.close()
+
+
+def test_foot_layer_is_computed_after_an_upgrade(tmp_path, gpx_dir):
+    import shutil
+    engine = HeatmapEngine(make_config(tmp_path))
+    assert engine.missing_groups() == []
+    engine.bulk_ingest([write_gpx(gpx_dir / "a.gpx", A, time=T0, sport="hiking")])
+    before = tiles(engine)
+    assert engine.missing_groups() == []
+    shutil.rmtree(engine.layer_dir("foot"))  # base laissée par la 1.2.0
+    assert engine.missing_groups() == ["foot"]
+    engine.rerender_all(layers=["foot"], include_global=False)
+    assert tiles(engine) == before and engine.missing_groups() == []
+    engine.close()
+
+
+# ---------- animation et ouverture de la carte ----------
+
+def decode(track):
+    p = np.array(track["p"]).reshape(-1, 2)
+    return np.cumsum(p, axis=0) / 1e5
+
+
+def test_timeline_is_ordered_and_follows_zones(tmp_path, gpx_dir):
+    from app import privacy
+    engine = HeatmapEngine(make_config(tmp_path))
+    engine.bulk_ingest([write_gpx(gpx_dir / "b.gpx", B, time="2024-12-31T08:00:00Z", sport="cycling"),
+                        write_gpx(gpx_dir / "a.gpx", A, time="2024-02-01T08:00:00Z", sport="running"),
+                        write_gpx(gpx_dir / "c.gpx", A, time="2023-02-01T08:00:00Z")])
+    line_ = engine.timeline(2024)
+    assert line_["days"] == 366 and [(t["d"], t["s"]) for t in line_["tracks"]] == [(32, "run"), (366, "ride")]
+    assert np.allclose(decode(line_["tracks"][0]), A, atol=1e-5)
+    engine.set_zones(privacy.validate_zones([{"lat": LAT, "lon": 2.0, "radius_m": 300}]))
+    assert decode(engine.timeline(2024)["tracks"][0])[:, 1].min() > 2.004
+    engine.close()
+    reopened = HeatmapEngine(make_config(tmp_path))  # les jours sont relus de la base
+    assert reopened.timeline(2024) == line_
+    reopened.close()
+
+
+def test_home_is_the_busiest_area_and_stays_coarse(engine, gpx_dir):
+    assert engine.home() is None
+    engine.bulk_ingest([write_gpx(gpx_dir / "a.gpx", line(LAT, 2.0, 2.01, 40) + line(LAT + 0.01, 2.0, 2.01, 2), time=T0),
+                        write_gpx(gpx_dir / "far.gpx", [(40.1, -3.2), (40.1, -3.1)], time="2024-06-01T08:00:00Z")])
+    assert engine.home() == [48.75, 2.25]

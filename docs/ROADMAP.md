@@ -61,7 +61,7 @@ The admin is translated client-side; error messages coming from the server (vali
 
 ## Fun
 
-- **Timelapse**: the heatmap building up month after month, exported as GIF or MP4 (filter tracks by date, render one frame per month).
+- **Timelapse export**: the animation of the map page saved as GIF or MP4.
 - **Recency coloring**: recent tracks bright, older ones fading.
 - **Explored squares**: count the visited cells of a grid (e.g. zoom-14 tiles) and the largest fully covered square — a classic exploration challenge, and the tile machinery is already there.
 - **Poster export**: a high-resolution render of an area on a sober basemap, ready to print.

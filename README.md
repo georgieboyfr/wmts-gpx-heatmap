@@ -9,7 +9,7 @@ Built to run on modest hardware (a home NAS such as Synology, a Raspberry Pi...)
 - **One heatmap per year**: besides the all-years heatmap, one layer per year of history and one for the current year (`heatmap-current`, which follows the calendar on its own). Each year gets its color gradient in one click among ready-made presets.
 - **One heatmap per sport** (running, trail, cycling, hiking...) and a **new paths** layer: what you covered this year and never before.
 - **Private when you want it**: an access token in the map address, and hidden zones around home or work.
-- **Map page** (`/map`), ready for phones: no GIS client needed to look at your heatmap.
+- **Map page** (`/map`), ready for phones: no GIS client needed to look at your heatmap, and an animation of the year on demand.
 - **Heatmap rendering** by accumulating tracks (each track is drawn as a line, not a point cloud), with a gaussian "glow" blur and a fully customizable color gradient.
 - **Automatic folder watching**: drop a `.gpx` file, it's on the map within seconds. Deleting or replacing a file removes or updates its track too. An activity present twice (Garmin and Strava exports) counts once.
 - **Optimized batch import**: files are always ingested in batches (at startup, and when many files land at once while running) — each affected tile is rendered once per batch, not once per file.
@@ -53,7 +53,7 @@ A ready-to-use image is published for Intel/AMD and ARM machines: **`ghcr.io/geo
 ```yaml
 services:
   wmts-gpx-heatmap:
-    image: ghcr.io/georgieboyfr/wmts-gpx-heatmap:1.2.0
+    image: ghcr.io/georgieboyfr/wmts-gpx-heatmap:1.2.1
     container_name: wmts-gpx-heatmap
     restart: unless-stopped
     user: "1000:1000"                    # owner of the data folders (`id` on the host; often 1026:100 on Synology)
@@ -106,7 +106,8 @@ Settings changed in the admin are stored as overrides in `settings.json` next to
 | `/tiles/heatmap/{z}/{x}/{y}.png` | GET | Same tiles in the usual XYZ order: the address for most mobile and web apps. Works with every layer name |
 | `/tiles/heatmap/{z}/{x}/{y}@2x.png` | GET | 512 px version, sharper on phones; computed on first request, then kept |
 | `/tiles/heatmap.json` | GET | TileJSON (address, zooms, bounds) |
-| `/map` | GET | Map page with layer selection; the address keeps the view, ready to share |
+| `/map` | GET | Map page with layer selection; the address keeps the view, ready to share. *Animate the year* plays a year day by day, for the selected sport if any |
+| `/map/timeline/2024.json` | GET | Tracks of a year, simplified (5 m) and ordered by day: the data of the animation. Hidden zones apply |
 | `/health` | GET | Confirms the service is up, returns the number of points currently in memory |
 | `/admin` | GET | Administration interface (see above) |
 
@@ -127,6 +128,7 @@ These layers are published, all listed in `GetCapabilities` (`heatmap` is `serve
 | `heatmap-current` | the current year; moves on to the next year by itself on January 1st, so a map using it never needs updating |
 | `heatmap-2025`, `heatmap-2024`… | one layer per year of history (only years with at least one activity) |
 | `heatmap-run`, `heatmap-trail`, `heatmap-ride`, `heatmap-hike`, `heatmap-snow`, `heatmap-water` | one layer per sport present, from the `<type>` of the GPX (Garmin and Strava both write it). An activity without a known type only shows in the other layers |
+| `heatmap-foot` | running, trail running, walking and hiking together: their passes add up |
 | `heatmap-new` | paths covered this year that no earlier (or undated) activity passes within ~20-40 m of; meant to be laid over another layer |
 
 ```

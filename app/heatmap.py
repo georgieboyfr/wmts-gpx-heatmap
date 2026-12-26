@@ -33,7 +33,7 @@ import time
 from collections import OrderedDict, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import mercantile
@@ -46,7 +46,7 @@ from .gradients import DEFAULTS as DEFAULT_GRADIENTS
 from .gradients import NEW, PRESETS
 from .gpx_utils import normalize_path
 from .jobs import NULL_PROGRESS
-from .sports import SPORTS
+from .sports import GROUPS, SPORTS, codes_of
 
 log = logging.getLogger("heatmap")
 
@@ -66,6 +66,9 @@ SPORTS_DIR = "sports"  # <tiles>/sports/<sport>/...
 NEW_DIR = "new"  # nouveaux chemins de l'année : <tiles>/new/<année>/...
 HD_DIR = "hd"  # tuiles @2x calculées à la demande : <tiles>/hd/<couche>/...
 LAYER_DIRS = (YEARS_DIR, SPORTS_DIR, NEW_DIR, HD_DIR)
+TIMELINE_TOLERANCE_M = 5.0  # simplification des traces envoyées à l'animation
+TIMELINE_CACHE_SIZE = 3
+HOME_CELL_DEG = 0.5  # maille servant à trouver la région la plus fréquentée
 LAYER_CACHE_SIZE = 6  # sous-ensembles de points par couche gardés en mémoire
 HD_SCALE = 2
 HD_THREADS = 2  # rendus @2x simultanés : une carte en demande une dizaine d'un coup
@@ -86,6 +89,11 @@ def _file_signature(path):
     except FileNotFoundError:
         return None
     return st.st_mtime, st.st_size
+
+
+def _day_of_year(ts) -> int:
+    """Jour de l'année (1-366) d'une activité, 0 si elle n'est pas datée."""
+    return datetime.fromtimestamp(ts, timezone.utc).timetuple().tm_yday if ts is not None else 0
 
 
 def _list_gpx(folder):
@@ -302,35 +310,38 @@ class Points:
     """Points en mémoire, triés par segment puis par ordre de passage (les runs d'un
     même seg_id sont contigus). Jamais modifié en place. lat / lon sont des entiers
     32 bits en microdegrés et seg un entier 32 bits, plus l'année de l'activité sur 16
-    bits (0 = non datée) et son sport sur 8 bits (0 = inconnu) : 15 octets par point (la
-    base garde les coordonnées complètes). Le rendu n'a pas besoin de ces deux-là (None)."""
+    bits (0 = non datée) , son sport sur 8 bits (0 = inconnu) et son jour dans l'année sur
+    16 bits (0 = non datée) : 17 octets par point (la base garde les coordonnées complètes).
+    Le rendu n'a pas besoin de ces trois-là (None)."""
     seg: np.ndarray
     lat: np.ndarray
     lon: np.ndarray
     year: np.ndarray = field(default=None)
     sport: np.ndarray = field(default=None)
+    day: np.ndarray = field(default=None)
 
     @classmethod
     def empty(cls):
         return cls(*(np.empty((0,), dtype=np.int32) for _ in range(3)),
-                   np.empty((0,), dtype=np.uint16), np.empty((0,), dtype=np.uint8))
+                   np.empty((0,), dtype=np.uint16), np.empty((0,), dtype=np.uint8), np.empty((0,), dtype=np.uint16))
 
     @classmethod
     def concat(cls, *parts):
         return cls(*(np.concatenate([getattr(p, name) for p in parts])
-                     for name in ("seg", "lat", "lon", "year", "sport")))
+                     for name in ("seg", "lat", "lon", "year", "sport", "day")))
 
     def subset(self, mask):
-        return Points(self.seg[mask], self.lat[mask], self.lon[mask], self.year[mask], self.sport[mask])
+        return Points(self.seg[mask], self.lat[mask], self.lon[mask], self.year[mask], self.sport[mask],
+                      self.day[mask])
 
     def years(self):
         """Années présentes (hors points non datés), triées."""
         return [int(y) for y in np.unique(self.year) if y]
 
     def sports(self):
-        """Familles de sport présentes, dans l'ordre de sports.SPORTS."""
+        """Groupes puis familles de sport présents, dans l'ordre de sports.py."""
         present = set(np.unique(self.sport).tolist())
-        return [name for name, code in SPORTS.items() if code in present]
+        return [g for g in GROUPS if present & set(codes_of(g))] + [name for name, code in SPORTS.items() if code in present]
 
     def bboxes(self):
         """Une ligne (année, sport, ouest, sud, est, nord) par segment. Les runs d'un même
@@ -482,6 +493,9 @@ class HeatmapEngine:
         self._layer_lock = threading.Lock()
         self._layer_cache = (None, OrderedDict())  # (points visibles, {couche: sous-ensemble})
         self._keys_cache = (None, None)
+        self._timeline_lock = threading.Lock()
+        self._timeline_cache = (None, OrderedDict())  # (points visibles, {année: traces})
+        self._home_cache = (None, None)
 
     def close(self):
         with self._lock, self._read_lock:
@@ -536,7 +550,8 @@ class HeatmapEngine:
                     cut = privacy.cut_disc(visible.seg, visible.lat, visible.lon, zone["hidden"])
                     if cut is not None:
                         seg, lat, lon, origin = cut
-                        visible = Points(seg, lat, lon, visible.year[origin], visible.sport[origin])
+                        visible = Points(seg, lat, lon, visible.year[origin], visible.sport[origin],
+                                         visible.day[origin])
                 self._visible_cache = (pts, zones, visible)
             return self._visible_cache[2]
 
@@ -569,7 +584,7 @@ class HeatmapEngine:
             if key == NEW:
                 sub = Points(*novelty.new_paths(base.seg, base.lat, base.lon, base.year == year))
             elif isinstance(key, str):
-                sub = base.subset(base.sport == SPORTS[key])
+                sub = base.subset(np.isin(base.sport, codes_of(key)))
             else:
                 sub = base.subset(base.year == key)
             cache[entry] = sub
@@ -663,12 +678,13 @@ class HeatmapEngine:
         self._next_seg_id = int(max_seg) + 1 if max_seg is not None else 0
 
     def _labels(self, seg):
-        """(année, sport) de chaque point, d'après le fichier de son segment."""
+        """(année, sport, jour) de chaque point, d'après le fichier de son segment."""
         rows = self.conn.execute(
-            "SELECT s.seg_id, COALESCE(f.year, 0), COALESCE(f.sport, '') "
+            "SELECT s.seg_id, COALESCE(f.year, 0), COALESCE(f.sport, ''), f.start_ts "
             "FROM segments s JOIN ingested_files f ON f.path = s.path").fetchall()
-        return (_values_of(seg, [(i, y) for i, y, _ in rows], np.uint16),
-                _values_of(seg, [(i, SPORTS.get(sp, 0)) for i, _, sp in rows], np.uint8))
+        return (_values_of(seg, [(i, y) for i, y, *_ in rows], np.uint16),
+                _values_of(seg, [(i, SPORTS.get(sp, 0)) for i, _, sp, _ in rows], np.uint8),
+                _values_of(seg, [(i, _day_of_year(ts)) for i, *_, ts in rows], np.uint16))
 
     def _file_row(self, path):
         return self.conn.execute("SELECT mtime, size, ok FROM ingested_files WHERE path=?", (path,)).fetchone()
@@ -779,7 +795,9 @@ class HeatmapEngine:
                              _to_e6(np.concatenate([pts[:, 1] for *_, pts in seg_arrays])),
                              np.repeat(np.array([a.year for _, a, _ in seg_arrays], dtype=np.uint16), sizes),
                              np.repeat(np.array([SPORTS.get(a.sport, 0) for _, a, _ in seg_arrays],
-                                                dtype=np.uint8), sizes))
+                                                dtype=np.uint8), sizes),
+                             np.repeat(np.array([_day_of_year(a.start_ts) for _, a, _ in seg_arrays],
+                                                dtype=np.uint16), sizes))
                 del seg_arrays
             else:
                 new = Points.empty()
@@ -938,8 +956,8 @@ class HeatmapEngine:
                     twins.append((path, twin))
                     self.conn.execute("UPDATE ingested_files SET ok=3, points=0, dup_of=? WHERE path=?", (twin, path))
             pts = self.pts
-            year, sport = self._labels(pts.seg)
-            self.pts = Points(pts.seg, pts.lat, pts.lon, year, sport)
+            year, sport, day = self._labels(pts.seg)
+            self.pts = Points(pts.seg, pts.lat, pts.lon, year, sport, day)
             removed = self._drop_points([p for p, _ in twins])
             if twins:
                 log.info("%d doublon(s) retiré(s) de la carte", len(twins))
@@ -955,6 +973,11 @@ class HeatmapEngine:
             self.rerender_all(progress, layers=[NEW], include_global=False)
             self._tile_count_cache = (0.0, 0)
             return len(found)
+
+    def missing_groups(self):
+        """Groupes de sports sans aucune tuile alors qu'ils ont des activités : base d'une
+        version qui ne connaissait pas cette couche."""
+        return [k for k in self.layer_keys() if k in GROUPS and not self.layer_dir(k).exists()]
 
     def set_zones(self, zones):
         """Remplace les zones de confidentialité. Les tuiles des zones ajoutées ou retirées
@@ -1049,7 +1072,8 @@ class HeatmapEngine:
             if year:
                 boxes[year].add((w, s, e, n))
             if sport:
-                boxes[names[sport]].add((w, s, e, n))
+                for key in [names[sport]] + [g for g, members in GROUPS.items() if names[sport] in members]:
+                    boxes[key].add((w, s, e, n))
         if NEW not in self.layer_keys():
             shutil.rmtree(self.layer_dir(NEW), ignore_errors=True)
             boxes.pop(NEW, None)
@@ -1343,6 +1367,51 @@ class HeatmapEngine:
             bounds = [float(lo_lon), float(lo_lat), float(hi_lon), float(hi_lat)]
         self._bounds_cache = (pts, bounds)
         return bounds
+
+    def home(self):
+        """(lat, lon) du milieu de la région la plus fréquentée, None sans données. Volontairement
+        grossier (maille d'un demi-degré) : ne dit rien d'une adresse."""
+        pts = self.visible_points()
+        key, home = self._home_cache
+        if key is pts:
+            return home
+        home = None
+        if len(pts):
+            size = int(HOME_CELL_DEG * COORD_SCALE)
+            cells, counts = np.unique(np.stack([pts.lat // size, pts.lon // size]), axis=1, return_counts=True)
+            home = [(float(v) + 0.5) * HOME_CELL_DEG for v in cells[:, counts.argmax()]]
+        self._home_cache = (pts, home)
+        return home
+
+    def timeline(self, year) -> dict:
+        """Traces d'une année dans l'ordre des jours, pour l'animation de la carte. Tirées des
+        points visibles : une zone masquée l'est aussi ici. Chaque trace est allégée et codée
+        en 1e-5 degré (~1 m) : premier point, puis écarts d'un point au suivant."""
+        with self._timeline_lock:
+            base = self.visible_points()
+            cached_base, cache = self._timeline_cache
+            if cached_base is not base:
+                cache = OrderedDict()
+                self._timeline_cache = (base, cache)
+            if year not in cache:
+                pts = self._layer_points(base, year)
+                names = {code: name for name, code in SPORTS.items()}
+                tracks = []
+                for idx in np.split(np.arange(len(pts)), np.flatnonzero(np.diff(pts.seg)) + 1):
+                    if len(idx) < 2:
+                        continue
+                    line = np.stack([pts.lat[idx], pts.lon[idx]], axis=1)
+                    line = line[simplify_track(line / COORD_SCALE, TIMELINE_TOLERANCE_M)]
+                    e5 = np.round(line / 10).astype(np.int64)
+                    first = idx[0]
+                    tracks.append({"d": int(pts.day[first]) or 1, "s": names.get(int(pts.sport[first]), ""),
+                                   "p": np.concatenate([e5[:1], np.diff(e5, axis=0)]).ravel().tolist()})
+                tracks.sort(key=lambda t: t["d"])
+                cache[year] = {"year": year, "days": datetime(year, 12, 31).timetuple().tm_yday, "tracks": tracks}
+                while len(cache) > TIMELINE_CACHE_SIZE:
+                    cache.popitem(last=False)
+            cache.move_to_end(year)
+            return cache[year]
 
     def list_files(self, query="", status="all", offset=0, limit=50) -> dict:
         where, args = [], []

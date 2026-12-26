@@ -6,8 +6,16 @@ GPX, chacun avec son vocabulaire (Strava a longtemps mis un simple numéro).
 
 # identifiant (suffixe de la couche) -> code en mémoire (0 = inconnu : couche globale seulement)
 SPORTS = {"run": 1, "trail": 2, "ride": 3, "hike": 4, "snow": 5, "water": 6}
-TITLES = {"run": "course", "trail": "trail", "ride": "vélo", "hike": "marche et randonnée",
+# couches qui réunissent plusieurs familles : leurs passages s'y additionnent
+GROUPS = {"foot": ("run", "trail", "hike")}
+TITLES = {"foot": "à pied", "run": "course", "trail": "trail", "ride": "vélo", "hike": "marche et randonnée",
           "snow": "sports de neige", "water": "sports nautiques"}
+
+
+def codes_of(key):
+    """Codes en mémoire d'une couche : une famille ou un groupe de familles."""
+    return [SPORTS[s] for s in GROUPS.get(key, (key,))]
+
 
 _STRAVA_NUMBERS = {"1": "ride", "4": "hike", "9": "run", "10": "hike"}
 # le premier mot trouvé l'emporte : « trail_running » avant « running », « snowshoeing »

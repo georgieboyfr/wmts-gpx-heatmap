@@ -15,8 +15,20 @@
   <label id="new-row" class="check" hidden><input type="checkbox" id="overlay-new"> <span id="new-label"></span></label>
   <label class="check"><input type="checkbox" id="dark"> <span id="dark-label">Fond sombre</span></label>
 </form>
+<button type="button" id="animate" class="animate" hidden></button>
+<div id="player" class="player" role="group" hidden>
+  <div class="player-row">
+    <button type="button" id="play" class="round"></button>
+    <strong id="day" class="day"></strong>
+    <select id="year"></select>
+    <button type="button" id="speed"></button>
+    <button type="button" id="stop">✕</button>
+  </div>
+  <input type="range" id="seek" min="1" max="365" step="1" value="1">
+</div>
 <p id="message" class="message" role="status" hidden></p>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="/admin/static/timeline.js"></script>
 <script src="/admin/static/map.js"></script>
 </body>
 </html>

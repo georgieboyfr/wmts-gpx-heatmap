@@ -1,6 +1,18 @@
 # Changelog
 
-## 1.2.0 — unreleased
+## 1.2.1 — unreleased
+
+### Features
+- **On foot**: `heatmap-foot` brings running, trail running, walking and hiking together, their passes adding up. It has its own gradient, like every layer.
+- **Animation of the year** on the map page, on demand: tracks appear day by day, with play/pause, speed and a slider. It follows the selected layer (a sport, or everything) and the year picked in the player.
+
+### Fixes
+- Map page: when tracks were spread too widely to fit at the minimum zoom, it opened on an empty map. It now opens on the busiest area.
+
+### Upgrading
+- The tiles of `heatmap-foot` are computed once at the first startup; activities are not read again.
+
+## 1.2.0 — 2026-12-26
 
 ### Fixes
 - **Garmin sync could leave permanent gaps**: it stopped after 20 known activities, even when an earlier sync had been interrupted before the end of the history, when a download had failed, or when the history depth had been increased. It now stops early only once the whole history has been walked through, and failed downloads are retried.

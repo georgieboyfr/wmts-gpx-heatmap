@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.0 — 2026-12-27
+
+### Features
+- **Draw a route** on the map page: pick a start, a shape (heart, star, cat, fish, tree, moon, or your own freehand drawing) and a distance from 2 to 25 km. The server returns up to five real loops that draw it, ready to download as GPX. It can prefer streets popular on Strava, or those you have never taken.
+- Streets and paths come from OpenStreetMap, through a public Overpass server, and are kept on disk (`osm` folder, next to the database).
+
+### Upgrading
+- Nothing to change. The feature shows up when the map is protected by a token (or with `ROUTES_PUBLIC=1`).
+
 ## 1.3.0 — 2026-12-27
 
 ### Features

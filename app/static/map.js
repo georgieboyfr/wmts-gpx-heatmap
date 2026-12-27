@@ -21,7 +21,18 @@ const T = {
     loading: "Chargement des traces…", noTracks: "Aucune trace de cette couche cette année-là.",
     run: "Course", trail: "Trail", ride: "Vélo", hike: "Marche et randonnée", snow: "Sports de neige", water: "Sports nautiques",
     zoom: (a, b) => `Pas de traces à ce zoom : affichées du zoom ${a} au zoom ${b}`,
-    noLeaflet: "La carte n'a pas pu être chargée (accès internet nécessaire).", error: "Carte indisponible.", empty: "Aucune trace pour l'instant." },
+    noLeaflet: "La carte n'a pas pu être chargée (accès internet nécessaire).", error: "Carte indisponible.", empty: "Aucune trace pour l'instant.",
+    routes: { open: "✎ Dessiner un parcours", title: "Dessiner un parcours", close: "Fermer", start: "Départ", startHint: "Touche la carte pour placer le départ", here: "Ma position",
+      locating: "Recherche de ta position…", noPosition: "Position indisponible : place le départ sur la carte.",
+      padHint: "Dessine d'un seul trait. La boucle se referme toute seule.", distance: "Distance", preferLabel: "Préférer", search: "Chercher les parcours",
+      cancel: "Annuler", back: "Modifier", gpx: "Télécharger le GPX", caution: "Vérifie le tracé avant de partir : certains passages peuvent être fermés. Le dénivelé n'est pas pris en compte.",
+      prefer: { popular: "Les rues fréquentées (Strava)", unseen: "Là où je ne suis jamais passé", none: "Peu importe" },
+      shapes: { heart: "Cœur", star: "Étoile", cat: "Chat", fish: "Poisson", tree: "Sapin", moon: "Lune", draw: "À la main", drawing: "Mon dessin" },
+      steps: { paths: "Récupération des rues et chemins… (jusqu'à 2 minutes la première fois)", strava: "Lecture de la fréquentation Strava…", search: "Essai de plus de 2 000 variantes…" },
+      gap: (m) => `Écart moyen au dessin : ${m} m`, liked: { unseen: (p) => `${p} % de chemins nouveaux pour toi` },
+      errors: { busy: "Une recherche est déjà en cours, réessaie dans une minute.", paths: "Le serveur OpenStreetMap est saturé. Réessaie dans quelques minutes.",
+        start: "Aucun chemin près du départ : déplace-le.", nothing: "Aucun parcours ne dessine cette forme ici. Essaie un autre départ, une autre distance ou une forme plus simple.",
+        error: "La recherche a échoué." } }, },
   en: { layer: "Layer", dark: "Dark basemap", all: "All years", current: "Current year", new: "New paths",
     overlay: "New paths this year", stravaOverlay: "Strava heatmap", stravaOff: "Hidden", strava: "All of Strava", "strava-unseen": "Never been there",
     stravaError: "Strava heatmap unavailable: check its address in the admin.", years: "By year", sports: "By sport",
@@ -29,7 +40,18 @@ const T = {
     loading: "Loading tracks…", noTracks: "No track of this layer that year.",
     run: "Running", trail: "Trail running", ride: "Cycling", hike: "Walking and hiking", snow: "Snow sports", water: "Water sports",
     zoom: (a, b) => `No tracks at this zoom: shown from zoom ${a} to ${b}`,
-    noLeaflet: "The map could not be loaded (internet access needed).", error: "Map unavailable.", empty: "No tracks yet." },
+    noLeaflet: "The map could not be loaded (internet access needed).", error: "Map unavailable.", empty: "No tracks yet.",
+    routes: { open: "✎ Draw a route", title: "Draw a route", close: "Close", start: "Start", startHint: "Tap the map to place the start", here: "My position",
+      locating: "Finding your position…", noPosition: "Position unavailable: place the start on the map.",
+      padHint: "Draw in a single stroke. The loop closes by itself.", distance: "Distance", preferLabel: "Prefer", search: "Find routes",
+      cancel: "Cancel", back: "Change", gpx: "Download the GPX", caution: "Check the route before you go: some passages may be closed. Elevation is not taken into account.",
+      prefer: { popular: "Popular streets (Strava)", unseen: "Where I have never been", none: "No preference" },
+      shapes: { heart: "Heart", star: "Star", cat: "Cat", fish: "Fish", tree: "Tree", moon: "Moon", draw: "Freehand", drawing: "My drawing" },
+      steps: { paths: "Fetching streets and paths… (up to 2 minutes the first time)", strava: "Reading Strava popularity…", search: "Trying over 2,000 variants…" },
+      gap: (m) => `Average distance to the drawing: ${m} m`, liked: { unseen: (p) => `${p}% of paths new to you` },
+      errors: { busy: "A search is already running, try again in a minute.", paths: "The OpenStreetMap server is overloaded. Try again in a few minutes.",
+        start: "No path near the start: move it.", nothing: "No route draws this shape here. Try another start, another distance or a simpler shape.",
+        error: "The search failed." } }, },
 }[LANG];
 
 function message(text) {
@@ -126,9 +148,11 @@ async function main() {
     const c = map.getCenter();
     const opts = ($("dark").checked ? "d" : "") + ($("overlay-new").checked ? "n" : "") + ({ strava: "s", "strava-unseen": "u" }[$("strava").value] || "") || "-";
     history.replaceState(null, "", `#${map.getZoom()}/${c.lat.toFixed(5)}/${c.lng.toFixed(5)}/${encodeURIComponent($("layer").value)}/${opts}`);
-    if (!player.active) message(!info.bounds ? T.empty : map.getZoom() < minZoom ? T.zoom(minZoom, 19) : stravaDown ? T.stravaError : "");
+    if (!player.active && !routes.active) message(!info.bounds ? T.empty : map.getZoom() < minZoom ? T.zoom(minZoom, 19) : stravaDown ? T.stravaError : "");
   }
   function update() {
+    $("actions").hidden = player.active || routes.active;
+    $("panel").hidden = routes.active;
     document.documentElement.classList.toggle("dark", $("dark").checked);
     shown.forEach((l) => map.removeLayer(l));
     const ids = [$("layer").value];
@@ -148,6 +172,7 @@ async function main() {
     sports: (key) => info.groups[key] || [key],
     dark: () => $("dark").checked, message, changed: () => update(),
   });
+  const routes = createRoutes(map, { base, T, config: info.routes, message, changed: () => update() });
   $("panel").addEventListener("change", (e) => {
     update();
     player.refresh(e.target.id === "layer");

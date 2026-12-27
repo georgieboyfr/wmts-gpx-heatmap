@@ -30,3 +30,13 @@ def test_label_and_env_are_key_value_pairs():
         if keyword in ("LABEL", "ENV"):
             for pair in re.findall(r'\S+="[^"]*"|\S+', rest):
                 assert "=" in pair, f"{keyword} : « {pair} » n'est pas de la forme clé=valeur"
+
+
+def test_image_embeds_the_route_engine():
+    # sans elle, l'image n'a ni compilateur ni source : le dessin de parcours disparaîtrait
+    lines = dockerfile_instructions()
+    built = next(i for i, line in enumerate(lines) if line.startswith("RUN g++"))
+    assert "native/gpsart.cpp" in " ".join(lines[:built])
+    assert any(line.startswith("COPY --from=native") and line.endswith("/app/app/libgpsart.so") for line in lines)
+    # « gpsart.so » serait importé à la place de gpsart.py : le nom ne doit être celui d'aucun module
+    assert not (ROOT / "app" / "libgpsart.py").exists()

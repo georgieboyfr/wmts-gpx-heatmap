@@ -14,8 +14,10 @@ body { font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; 
 .panel .check { display: flex; align-items: center; gap: 8px; min-height: 34px; margin-top: 4px; cursor: pointer; }
 .panel .check input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
 .message { left: 50%; bottom: calc(28px + env(safe-area-inset-bottom)); transform: translateX(-50%); margin: 0; padding: 8px 12px; max-width: calc(100vw - 20px); }
-.animate, .player { position: fixed; z-index: 1000; bottom: calc(28px + env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); background: var(--surface); border: 1px solid var(--border); }
-.animate { font: inherit; font-weight: 600; color: var(--text); border-radius: 999px; min-height: 44px; padding: 0 20px; cursor: pointer; }
+.actions, .player { position: fixed; z-index: 1000; bottom: calc(28px + env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); }
+.actions { display: flex; flex-wrap: wrap-reverse; justify-content: center; gap: 8px; width: max-content; max-width: calc(100vw - 16px); }
+.animate, .player { background: var(--surface); border: 1px solid var(--border); }
+.animate { font: inherit; font-weight: 600; color: var(--text); border-radius: 999px; min-height: 44px; padding: 0 16px; white-space: nowrap; cursor: pointer; }
 .player { border-radius: 14px; padding: 10px 12px; width: 460px; max-width: calc(100vw - 20px); }
 .player-row { display: flex; align-items: center; gap: 8px; }
 .player button, .player select { font: inherit; font-size: 16px; color: inherit; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; min-width: 40px; height: 40px; padding: 0 8px; cursor: pointer; }
@@ -24,3 +26,32 @@ body { font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; 
 .player input[type=range] { display: block; width: 100%; height: 32px; margin: 4px 0 0; accent-color: var(--accent); }
 .animate:focus-visible, .player :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .message { bottom: calc(84px + env(safe-area-inset-bottom)); }
+
+/* parcours en forme de dessin */
+.route { position: fixed; z-index: 1100; left: 50%; bottom: 0; transform: translateX(-50%); width: 460px; max-width: 100vw; max-height: 72vh; overflow: auto; padding: 10px 14px calc(14px + env(safe-area-inset-bottom)); background: var(--surface); border: 1px solid var(--border); border-bottom: 0; border-radius: 16px 16px 0 0; }
+.route p { margin: 6px 0; }
+.route .hint { color: var(--muted); font-size: 13px; }
+.route .note { color: #c0392b; }
+.dark .route .note { color: #ff8a7a; }
+.route-head, .route-line { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 44px; }
+.route-head { font-size: 16px; }
+.route button, .route .main, .route select { font: inherit; font-size: 15px; color: inherit; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; min-height: 44px; padding: 0 12px; cursor: pointer; }
+.route .main { display: flex; align-items: center; justify-content: center; background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; text-decoration: none; }
+.dark .route .main { color: #0d1420; }
+.route button.main { width: 100%; margin-top: 8px; }
+.route-line .main { flex: 1; }
+.route button:disabled { opacity: .5; cursor: default; }
+.route-line input[type=range] { flex: 1; min-width: 0; height: 32px; accent-color: var(--accent); }
+.route-line output { min-width: 58px; text-align: right; font-variant-numeric: tabular-nums; }
+.route-line select { flex: 1; min-width: 0; font-size: 16px; }
+.shapes { display: flex; gap: 8px; overflow-x: auto; padding: 4px 0 8px; }
+.route .shape { flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; min-width: 66px; min-height: 66px; padding: 6px; font-size: 12px; }
+.shape svg { width: 28px; height: 28px; fill: none; stroke: currentColor; stroke-width: .16; stroke-linejoin: round; }
+.route [aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); color: var(--accent); }
+.pad-box { text-align: center; }
+.pad-box canvas { width: min(220px, 34vh); height: min(220px, 34vh); border: 1px dashed var(--muted); border-radius: 12px; touch-action: none; }
+.route progress { display: block; width: 100%; height: 10px; margin: 10px 0 14px; accent-color: var(--accent); }
+.choices { display: flex; gap: 8px; overflow-x: auto; padding: 4px 0; }
+.choices button { flex: 1 0 auto; }
+.route-start { border-radius: 50%; background: #fff; border: 7px solid #ff2e63; box-shadow: 0 1px 5px rgba(0, 0, 0, .5); }
+.route :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

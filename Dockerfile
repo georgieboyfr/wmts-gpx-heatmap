@@ -1,7 +1,13 @@
+# moteur de recherche de parcours (C++), compilé à part : l'image finale n'a pas de compilateur
+FROM python:3.12-slim AS native
+RUN apt-get update && apt-get install -y --no-install-recommends g++
+COPY native/gpsart.cpp /src/
+RUN g++ -std=c++17 -O3 -fno-math-errno -fno-trapping-math -shared -fPIC -pthread -static-libstdc++ -static-libgcc /src/gpsart.cpp -o /src/libgpsart.so
+
 FROM python:3.12-slim
 
 LABEL org.opencontainers.image.title="wmts-gpx-heatmap" \
-      org.opencontainers.image.version="1.3.0"
+      org.opencontainers.image.version="1.4.0"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -15,6 +21,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 RUN useradd --uid 1000 --create-home app
 
 COPY app /app/app
+COPY --from=native /src/libgpsart.so /app/app/libgpsart.so
 # configuration par défaut, utilisée si aucun config.yaml n'est monté sur /config
 COPY config.yaml /app/config.yaml
 

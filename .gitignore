@@ -18,3 +18,6 @@ venv/
 
 # Tests
 .pytest_cache/
+
+# Moteur compilé (voir Dockerfile)
+*.so

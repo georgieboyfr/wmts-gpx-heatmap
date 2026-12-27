@@ -16,7 +16,33 @@
   <label id="strava-row" hidden><span id="strava-label">Strava</span><select id="strava"></select></label>
   <label class="check"><input type="checkbox" id="dark"> <span id="dark-label">Fond sombre</span></label>
 </form>
-<button type="button" id="animate" class="animate" hidden></button>
+<div id="actions" class="actions">
+  <button type="button" id="animate" class="animate" hidden></button>
+  <button type="button" id="route-open" class="animate" hidden></button>
+</div>
+<section id="route" class="route" hidden>
+  <div class="route-head"><strong data-t="title"></strong><button type="button" id="route-close">✕</button></div>
+  <div id="route-setup">
+    <div class="route-line"><span class="hint" data-t="startHint"></span><button type="button" id="route-here" data-t="here"></button></div>
+    <div id="route-shapes" class="shapes"></div>
+    <div id="route-pad-box" class="pad-box" hidden><canvas id="route-pad"></canvas><p class="hint" data-t="padHint"></p></div>
+    <label class="route-line"><span data-t="distance"></span><input type="range" id="route-km" step="0.5"><output id="route-km-value"></output></label>
+    <label class="route-line"><span data-t="preferLabel"></span><select id="route-prefer"></select></label>
+    <button type="button" id="route-search" class="main" data-t="search"></button>
+  </div>
+  <div id="route-busy" hidden>
+    <p id="route-step" role="status"></p>
+    <progress id="route-progress" max="1" value="0"></progress>
+    <button type="button" id="route-cancel" data-t="cancel"></button>
+  </div>
+  <div id="route-results" hidden>
+    <div id="route-list" class="choices"></div>
+    <p id="route-detail" class="hint"></p>
+    <div class="route-line"><button type="button" id="route-back" data-t="back"></button><a id="route-gpx" class="main" download data-t="gpx"></a></div>
+    <p class="hint" data-t="caution"></p>
+  </div>
+  <p id="route-note" class="note" role="alert" hidden></p>
+</section>
 <div id="player" class="player" role="group" hidden>
   <div class="player-row">
     <button type="button" id="play" class="round"></button>
@@ -30,6 +56,7 @@
 <p id="message" class="message" role="status" hidden></p>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="/admin/static/timeline.js"></script>
+<script src="/admin/static/routes.js"></script>
 <script src="/admin/static/map.js"></script>
 </body>
 </html>

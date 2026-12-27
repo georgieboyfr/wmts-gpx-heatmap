@@ -13,3 +13,4 @@ tests/
 .venv/
 venv/
 *.md
+*.so

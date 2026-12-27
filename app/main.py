@@ -9,9 +9,10 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import List
+from typing import List, Literal
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
 
@@ -21,9 +22,9 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from . import __version__, garmin_account, garmin_sync, gradients, heatmap, privacy, sports, strava, watcher
+from . import __version__, garmin_account, garmin_sync, gpsart, gradients, heatmap, osm, privacy, sports, strava, watcher
 from .gpx_utils import is_gpx, normalize_path
 from .jobs import JobCancelled, JobManager, LogBuffer
 from .settings import Settings, load_config
@@ -95,6 +96,8 @@ account = garmin_account.GarminAccount(
 )
 garmin = garmin_sync.GarminSync(WATCH_DIR, DATA_DIR / "garmin_sync.json")
 jobs = JobManager()
+route_finder = gpsart.RouteFinder(DATA_DIR / "osm", osm.urls_from_env(os.environ.get("OVERPASS_URL")),
+                                  threads=max(1, min(4, heatmap._available_cpus() - 1)))
 
 _garmin_wakeup = threading.Event()
 _next_garmin_sync = None
@@ -608,7 +611,72 @@ def map_info():
             "bounds": engine.data_bounds(), "home": engine.home(), "groups": sports.GROUPS,
             "strava": [{"id": strava.LAYER, "zoom": strava_zoom()}, {"id": strava.UNSEEN_LAYER, "zoom": strava_zoom(True)}]
             if strava_relay.enabled else [],
+            "routes": {"km": gpsart.KM, "shapes": {k: v.round(3).tolist() for k, v in gpsart.SHAPES.items()},
+                       "prefer": [p for p in gpsart.PREFERENCES if p != "popular" or strava_relay.enabled]} if routes_enabled() else None,
             "layers": [{"id": ident, "key": key, "kind": kind} for ident, _, key, kind in layers()]}
+
+
+# --- parcours en forme de dessin ---
+
+def routes_enabled():
+    """Une recherche occupe le serveur et interroge OpenStreetMap : réservée aux cartes protégées
+    par un jeton, sauf si ROUTES_PUBLIC l'ouvre à tous."""
+    return bool(map_token() or os.environ.get("ROUTES_PUBLIC", "").lower() in ("1", "true", "yes")) and gpsart.available()
+
+
+class RouteBody(BaseModel):
+    lat: float = Field(ge=-75, le=75)
+    lon: float = Field(ge=-180, le=180)
+    km: float = Field(ge=gpsart.KM[0], le=gpsart.KM[1])
+    shape: str | None = None
+    drawing: List[List[float]] | None = Field(default=None, max_length=2000)
+    prefer: Literal["popular", "unseen", "none"] = "popular"
+    name: str = Field(default="", max_length=60)
+
+
+@app.post("/map/routes")
+def start_route_search(body: RouteBody):
+    if not routes_enabled():
+        raise HTTPException(404, "Dessin de parcours désactivé")
+    try:
+        shape = gpsart.SHAPES[body.shape] if body.shape else gpsart.from_drawing(body.drawing or [])
+    except (KeyError, ValueError) as e:
+        raise HTTPException(400, str(e))
+    job = route_finder.submit(body.name.strip() or "GPS art", lat=body.lat, lon=body.lon, km=body.km, shape=shape,
+                              prefer=body.prefer, points=engine.visible_points(), relay=strava_relay)
+    if job is None:
+        raise HTTPException(409, "Une recherche est déjà en cours")
+    return job.to_dict()
+
+
+def _route_job(job_id):
+    job = route_finder.get(job_id) if routes_enabled() else None
+    if job is None:
+        raise HTTPException(404, "Recherche inconnue")
+    return job
+
+
+@app.get("/map/routes/{job_id}")
+def route_search(job_id: str):
+    return Response(json.dumps(_route_job(job_id).to_dict()), media_type="application/json", headers={"Cache-Control": "no-store"})
+
+
+@app.delete("/map/routes/{job_id}")
+def cancel_route_search(job_id: str):
+    _route_job(job_id).cancel()
+    return {"cancelled": True}
+
+
+@app.get("/map/routes/{job_id}/{number}.gpx")
+def route_gpx(job_id: str, number: int):
+    job = _route_job(job_id)
+    routes = (job.result or {}).get("routes", [])
+    if not 1 <= number <= len(routes):
+        raise HTTPException(404, "Parcours inconnu")
+    route = routes[number - 1]
+    slug = re.sub(r"[^a-z0-9]+", "-", unicodedata.normalize("NFKD", job.name.replace("œ", "oe").replace("Œ", "Oe")).encode("ascii", "ignore").decode().lower()).strip("-") or "gps-art"
+    return Response(gpsart.gpx(route, f"{job.name} {route['km']:.1f} km"), media_type="application/gpx+xml",
+                    headers={"Content-Disposition": f'attachment; filename="{slug}-{number}.gpx"', "Cache-Control": "no-store"})
 
 
 @app.get("/health")

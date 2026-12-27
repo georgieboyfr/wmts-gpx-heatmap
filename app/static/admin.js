@@ -174,7 +174,7 @@ function selectTab(tab) {
   window.scrollTo(0, 0);
   if (tab === "data") loadFiles();
   if (tab === "render") initMap();
-  if (tab === "layers") loadLayers();
+  if (tab === "layers") { loadLayers(); loadStrava(); }
   if (tab === "privacy") loadPrivacy();
   if (tab === "logs") pollLogs(true);
 }
@@ -956,6 +956,41 @@ function updateLayersMap() {
   const url = tileUrl(l.id, state.layers.stamp);
   state.layers.tiles = L.tileLayer(url, { minZoom: d.zoom[0], maxZoom: d.zoom[1], maxNativeZoom: d.zoom[1] }).addTo(map);
 }
+
+// ---------- heatmap Strava ----------
+
+async function loadStrava() {
+  try { renderStrava(await api("/admin/api/strava")); }
+  catch (err) { toast(err.message, "err"); }
+}
+
+function renderStrava(d) {
+  $("#strava-url").value = d.url;
+  $("#strava-off").hidden = !d.url;
+  $("#strava-syntax").innerHTML = !d.url ? "" : Object.entries(d.tiles)
+    .map(([id, url]) => snippet(t(`strava.layer_${id}`), url, t(`strava.layer_${id}_hint`))).join("");
+}
+
+async function saveStrava(url) {
+  const result = $("#strava-result");
+  const buttons = $("#strava-form").querySelectorAll(".row button");
+  buttons.forEach((b) => { b.disabled = true; });
+  result.hidden = true;
+  try {
+    const d = await api("/admin/api/strava", { method: "PUT", body: { url } });
+    renderStrava(d);
+    result.className = `notice ${d.error ? "warn" : "info"}`;
+    result.textContent = !d.url ? t("strava.disabled") : d.error ? t("strava.failed", { error: d.error }) : t("strava.ok");
+  } catch (err) {
+    result.className = "notice warn";
+    result.textContent = err.message;
+  }
+  result.hidden = false;
+  buttons.forEach((b) => { b.disabled = false; });
+}
+
+$("#strava-form").addEventListener("submit", (e) => { e.preventDefault(); saveStrava($("#strava-url").value); });
+$("#strava-off").addEventListener("click", () => saveStrava(""));
 
 // ---------- confidentialité ----------
 

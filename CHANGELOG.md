@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0 — 2026-12-27
+
+### Features
+- **Strava global heatmap** (optional): an overlay on the map page, under your own tracks. Its tile address (a [strava-heatmap-proxy](https://github.com/patrickziegler/strava-heatmap-proxy) or equivalent) is set and tested in the admin's *Layers* tab.
+- **Never been there**: the popular paths of that heatmap, minus everything within 35 m of your tracks. Both are also served as tiles, `/tiles/strava/...` and `/tiles/strava-unseen/...`.
+
 ## 1.2.1 — unreleased
 
 ### Features

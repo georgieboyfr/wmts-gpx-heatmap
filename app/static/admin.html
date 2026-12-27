@@ -309,6 +309,19 @@
             <h2 data-i18n="layers.syntax">Syntaxe</h2>
             <div id="layer-syntax"></div>
           </div>
+          <form id="strava-form" class="card">
+            <h2 data-i18n="strava.title">Heatmap Strava</h2>
+            <p class="muted small" data-i18n="strava.intro"></p>
+            <label class="field"><span data-i18n="strava.url">Adresse des tuiles</span>
+              <input type="text" id="strava-url" inputmode="url" autocapitalize="off" autocomplete="off" spellcheck="false" maxlength="1000" placeholder="http://192.168.1.50:9192"></label>
+            <p class="muted small" data-i18n="strava.hint"></p>
+            <p id="strava-result" class="notice" role="status" hidden></p>
+            <div class="row gap wrap">
+              <button class="btn primary" type="submit" data-i18n="strava.save">Enregistrer et tester</button>
+              <button class="btn ghost" type="button" id="strava-off" data-i18n="strava.off">Désactiver</button>
+            </div>
+            <div id="strava-syntax"></div>
+          </form>
         </div>
       </div>
     </section>

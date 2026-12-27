@@ -72,6 +72,8 @@ HOME_CELL_DEG = 0.5  # maille servant à trouver la région la plus fréquentée
 LAYER_CACHE_SIZE = 6  # sous-ensembles de points par couche gardés en mémoire
 HD_SCALE = 2
 HD_THREADS = 2  # rendus @2x simultanés : une carte en demande une dizaine d'un coup
+NEAR_MAX_PX = 60  # demi-largeur maximale du couloir autour des traces (near_tracks)
+NEAR_MIN_PX = 5  # et minimale : aux petits zooms, l'épaisseur du trait d'une autre heatmap
 NEW_MARGIN_DEG = 0.002  # une trace peut changer le statut « nouveau » de ses abords (~50 m)
 DUP_START_S, DUP_DISTANCE_M, DUP_LENGTH = 30, 300, 0.05  # tolérances de détection des doublons
 # rendu en attente : couches concernées par une zone à recalculer, en plus de son année et son sport
@@ -487,6 +489,7 @@ class HeatmapEngine:
         self._tile_count_cache = (0.0, 0)
         self._preview_cache = SelectionCache()
         self._hd_cache = SelectionCache()
+        self._near_cache = SelectionCache()
         self._hd_slots = threading.Semaphore(HD_THREADS)
         self._visible_lock = threading.Lock()
         self._visible_cache = (None, None, None)  # (points, zones, points visibles)
@@ -1264,6 +1267,23 @@ class HeatmapEngine:
         buf = io.BytesIO()
         _save_png(img, buf, compress_level=1)  # servi en local : vitesse avant taille
         return buf.getvalue()
+
+    def near_tracks(self, z, x, y, scale, radius_m):
+        """Pixels d'une tuile (256 × scale) à moins de radius_m d'une trace visible, None s'il n'y
+        en a pas. Une zone masquée l'est aussi ici : rien n'y est signalé comme parcouru."""
+        pts = self.visible_points()
+        if not len(pts):
+            return None
+        b = mercantile.bounds(x, y, z)
+        m_per_px = 40075016.686 * math.cos(math.radians((b.north + b.south) / 2)) / (2 ** z * TILE_SIZE * scale)
+        half = min(max(radius_m / m_per_px, NEAR_MIN_PX * scale / 2), NEAR_MAX_PX)
+        # couloir plein : un trait large, sans flou, dont tout passage donne l'indice maximal.
+        # Marge fixe, pour que les sélections de points servent à tous les zooms
+        params = replace(self.params, line_width_px=int(round(half * 2)), blur_sigma_px=0, vmax=1.0,
+                         contrast_boost=0, scale=scale, pad=(NEAR_MAX_PX + 2) * scale)
+        with self._hd_slots:
+            img = self._draw_tile(pts, params, z, x, y, self._near_cache.get(pts, None, pts, params, z, x, y))
+        return None if img is None else np.asarray(img) > 0
 
     def hd_tile(self, z, x, y, key=None):
         """Fichier de la tuile @2x (512 px), calculée à la première demande puis gardée. Elle

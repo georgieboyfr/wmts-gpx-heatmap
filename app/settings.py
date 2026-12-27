@@ -129,6 +129,17 @@ class Settings:
                 self._overrides["map_token"] = token
             self._save()
 
+    @property
+    def strava_url(self):
+        """Adresse des tuiles Strava choisie dans l'admin : None si jamais réglée, vide si désactivée."""
+        with self._lock:
+            return self._overrides.get("strava_url")
+
+    def set_strava_url(self, url: str):
+        with self._lock:
+            self._overrides["strava_url"] = url
+            self._save()
+
     def overrides(self) -> dict:
         with self._lock:
             return copy.deepcopy(self._overrides)

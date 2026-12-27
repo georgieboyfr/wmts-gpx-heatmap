@@ -15,6 +15,7 @@ from typing import List
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
 
+import mercantile
 from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,7 +23,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, garmin_account, garmin_sync, gradients, heatmap, privacy, sports, watcher
+from . import __version__, garmin_account, garmin_sync, gradients, heatmap, privacy, sports, strava, watcher
 from .gpx_utils import is_gpx, normalize_path
 from .jobs import JobCancelled, JobManager, LogBuffer
 from .settings import Settings, load_config
@@ -62,6 +63,16 @@ if ENV_MAP_TOKEN and not privacy.TOKEN_RE.fullmatch(ENV_MAP_TOKEN):
     raise ValueError("MAP_TOKEN invalide : 8 à 128 caractères parmi A-Z a-z 0-9 _ -")
 
 settings = Settings(CONFIG, CONFIG["paths"].get("settings") or DATA_DIR / "settings.json")
+ENV_STRAVA_URL = strava.normalize_url(os.environ.get("STRAVA_URL", ""))
+
+
+def _strava_url():
+    """Adresse choisie dans l'admin (vide = désactivée), sinon celle de STRAVA_URL."""
+    saved = settings.strava_url
+    return ENV_STRAVA_URL if saved is None else saved
+
+
+strava_relay = strava.StravaRelay(_strava_url())
 
 
 def _make_engine():
@@ -510,6 +521,43 @@ def _xyz(layer, z, x, y, request, hd):
     return serve_tile(z, x, y, request, key, hd)
 
 
+def strava_zoom(unseen=False):
+    """Zooms servis. Hors de ceux des traces, rien ne dit ce qui a déjà été parcouru."""
+    lo, hi = strava.ZOOM
+    return [max(lo, engine.params.min_zoom), min(hi, engine.params.max_zoom)] if unseen else [lo, hi]
+
+
+def _strava_tile(z, x, y, unseen):
+    lo, hi = strava_zoom(unseen)
+    if not strava_relay.enabled or not lo <= z <= hi or x >= 2 ** z or y >= 2 ** z:
+        raise HTTPException(404, "Tuile Strava indisponible")
+    try:
+        tile = strava_relay.tile(z, x, y)
+        if tile and unseen:
+            tile = strava.unseen(tile[0], lambda scale: engine.near_tracks(
+                z, x, y, scale, strava.UNSEEN_RADIUS_M)), "image/png"
+    except strava.StravaError:
+        return Response("Heatmap Strava injoignable", status_code=502, headers={"Cache-Control": "no-store"})
+    if tile is None:
+        return Response(status_code=404, headers={"Cache-Control": "no-store"})
+    # « jamais parcouru » change à chaque activité importée, la heatmap Strava de loin en loin
+    age = TILE_CACHE_S if unseen else 86400
+    return Response(content=tile[0], media_type=tile[1], headers={"Cache-Control": f"private, max-age={age}"})
+
+
+# déclarées avant les routes /tiles/{layer}/..., qui les captureraient
+@app.get(f"/tiles/{strava.LAYER}/{{z:int}}/{{x:int}}/{{y:int}}.png")
+def strava_tile(z: int, x: int, y: int):
+    """Heatmap globale Strava, relayée depuis l'adresse réglée dans l'admin."""
+    return _strava_tile(z, x, y, False)
+
+
+@app.get(f"/tiles/{strava.UNSEEN_LAYER}/{{z:int}}/{{x:int}}/{{y:int}}.png")
+def strava_unseen_tile(z: int, x: int, y: int):
+    """Chemins fréquentés sur Strava où aucune de ses traces ne passe."""
+    return _strava_tile(z, x, y, True)
+
+
 @app.get("/tiles/{layer}/{z:int}/{x:int}/{y:int}@2x.png")
 def xyz_tile_hd(layer: str, z: int, x: int, y: int, request: Request):
     return _xyz(layer, z, x, y, request, True)
@@ -558,6 +606,8 @@ def map_timeline(year: int, request: Request):
 def map_info():
     return {"title": TITLE, "zoom": [engine.params.min_zoom, engine.params.max_zoom],
             "bounds": engine.data_bounds(), "home": engine.home(), "groups": sports.GROUPS,
+            "strava": [{"id": strava.LAYER, "zoom": strava_zoom()}, {"id": strava.UNSEEN_LAYER, "zoom": strava_zoom(True)}]
+            if strava_relay.enabled else [],
             "layers": [{"id": ident, "key": key, "kind": kind} for ident, _, key, kind in layers()]}
 
 
@@ -749,7 +799,7 @@ def api_settings():
     eff = settings.effective()
     return {
         "effective": {"render": eff["render"], "color_gradient": eff["color_gradient"], "garmin": eff["garmin"]},
-        "overrides": {k: v for k, v in settings.overrides().items() if k not in ("map_token", "privacy_zones")},
+        "overrides": {k: v for k, v in settings.overrides().items() if k not in ("map_token", "privacy_zones", "strava_url")},
         "defaults": {"render": CONFIG["render"], "color_gradient": CONFIG["color_gradient"],
                      "garmin": CONFIG.get("garmin") or {}},
         "presets": gradients.PRESETS,
@@ -850,6 +900,49 @@ def api_set_year_gradients(request: Request, values: dict = Body(...)):
     log.info("Dégradés des couches modifiés depuis l'admin")
     job = submit_layers_rerender(changed)[0].to_dict() if changed else None
     return {**api_layers(request), "job": job}
+
+
+# --- heatmap Strava ---
+
+def _strava_status(request):
+    prefix = f"/t/{map_token()}" if map_token() else ""
+    base = public_base(request, prefix)
+    return {"url": strava_relay.url, "from_env": bool(ENV_STRAVA_URL) and settings.strava_url is None,
+            "tiles": {ident: f"{base}/tiles/{ident}/{{z}}/{{x}}/{{y}}.png"
+                      for ident in (strava.LAYER, strava.UNSEEN_LAYER)}}
+
+
+@admin.get("/api/strava")
+def api_strava(request: Request):
+    return _strava_status(request)
+
+
+class StravaBody(BaseModel):
+    url: str
+
+
+@admin.put("/api/strava")
+def api_set_strava(body: StravaBody, request: Request):
+    """Enregistre l'adresse (vide = désactivée) après l'avoir essayée sur une tuile de la région
+    la plus fréquentée. Gardée même si l'essai échoue : le proxy est peut-être arrêté."""
+    global strava_relay
+    try:
+        relay = strava.StravaRelay(body.url)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    settings.set_strava_url(relay.url)
+    strava_relay = relay
+    log.info("Heatmap Strava %s depuis l'admin", "réglée" if relay.enabled else "désactivée")
+    error = None
+    if relay.enabled:
+        lat, lon = engine.home() or (48.86, 2.35)
+        t = mercantile.tile(lon, lat, 10)
+        try:
+            if relay.tile(t.z, t.x, t.y) is None:
+                error = "réponse 404"
+        except strava.StravaError as e:
+            error = str(e)
+    return {**_strava_status(request), "error": error}
 
 
 # --- confidentialité ---

@@ -15,14 +15,16 @@ function lang() {
 const LANG = lang();
 const T = {
   fr: { layer: "Couche", dark: "Fond sombre", all: "Toutes les années", current: "Année en cours", new: "Nouveaux chemins",
-    overlay: "Nouveaux chemins de l'année", years: "Par année", sports: "Par sport",
+    overlay: "Nouveaux chemins de l'année", stravaOverlay: "Heatmap Strava", stravaOff: "Masquée", strava: "Tout Strava", "strava-unseen": "Jamais parcouru",
+    stravaError: "Heatmap Strava indisponible : vérifier son adresse dans l'admin.", years: "Par année", sports: "Par sport",
     foot: "À pied", animate: "▶\uFE0E Animer l'année", play: "Lire", pause: "Pause", stop: "Fermer l'animation", speed: "Vitesse", year: "Année", seek: "Jour",
     loading: "Chargement des traces…", noTracks: "Aucune trace de cette couche cette année-là.",
     run: "Course", trail: "Trail", ride: "Vélo", hike: "Marche et randonnée", snow: "Sports de neige", water: "Sports nautiques",
     zoom: (a, b) => `Pas de traces à ce zoom : affichées du zoom ${a} au zoom ${b}`,
     noLeaflet: "La carte n'a pas pu être chargée (accès internet nécessaire).", error: "Carte indisponible.", empty: "Aucune trace pour l'instant." },
   en: { layer: "Layer", dark: "Dark basemap", all: "All years", current: "Current year", new: "New paths",
-    overlay: "New paths this year", years: "By year", sports: "By sport",
+    overlay: "New paths this year", stravaOverlay: "Strava heatmap", stravaOff: "Hidden", strava: "All of Strava", "strava-unseen": "Never been there",
+    stravaError: "Strava heatmap unavailable: check its address in the admin.", years: "By year", sports: "By sport",
     foot: "On foot", animate: "▶\uFE0E Animate the year", play: "Play", pause: "Pause", stop: "Close the animation", speed: "Speed", year: "Year", seek: "Day",
     loading: "Loading tracks…", noTracks: "No track of this layer that year.",
     run: "Running", trail: "Trail running", ride: "Cycling", hike: "Walking and hiking", snow: "Snow sports", water: "Water sports",
@@ -61,6 +63,7 @@ async function main() {
   $("layer-label").textContent = T.layer;
   $("dark-label").textContent = T.dark;
   $("new-label").textContent = T.overlay;
+  $("strava-label").textContent = T.stravaOverlay;
   if (typeof L === "undefined") return message(T.noLeaflet);
   const r = await fetch(`${base}/map.json`);
   if (!r.ok) throw new Error(r.status);
@@ -75,6 +78,9 @@ async function main() {
   const fresh = info.layers.find((l) => l.kind === "new");
   $("new-row").hidden = !fresh;
   $("overlay-new").checked = !!fresh && flags.includes("n");
+  $("strava-row").hidden = !info.strava.length;
+  $("strava").append(option({ id: "" }, T.stravaOff), ...info.strava.map((l) => option(l, T[l.id])));
+  if (info.strava.length) $("strava").value = flags.includes("s") ? info.strava[0].id : flags.includes("u") ? info.strava[1].id : "";
   $("dark").checked = layerId ? flags.includes("d") : matchMedia("(prefers-color-scheme: dark)").matches;
 
   const map = L.map("map", { minZoom: 2, maxZoom: 19 });
@@ -95,11 +101,32 @@ async function main() {
   let shown = [];
   const tiles = (id) => L.tileLayer(`${base}/tiles/${encodeURIComponent(id)}/{z}/{x}/{y}{r}.png`, { minZoom, maxZoom: 19, maxNativeZoom: maxZoom });
 
+  // sous les traces perso ; un message si aucune tuile n'arrive (proxy arrêté, session expirée)
+  let stravaDown = false;
+  function stravaTiles() {
+    const source = info.strava.find((l) => l.id === $("strava").value);
+    if (!source) return [];
+    const [lo, hi] = source.zoom;
+    let ok = 0, failed = 0;
+    const layer = L.tileLayer(`${base}/tiles/${source.id}/{z}/{x}/{y}.png`, {
+      minZoom: lo, maxZoom: 19, maxNativeZoom: hi, opacity: source.id === "strava" ? 0.65 : 0.9, attribution: '&copy; <a href="https://www.strava.com/maps/global-heatmap">Strava</a>',
+    });
+    layer.on("loading", () => { ok = failed = 0; });
+    layer.on("tileload", () => { ok++; });
+    layer.on("tileerror", () => { failed++; });
+    layer.on("load", () => {
+      if (!ok && !failed) return;
+      stravaDown = !ok;
+      remember();
+    });
+    return [layer];
+  }
+
   function remember() {
     const c = map.getCenter();
-    const opts = ($("dark").checked ? "d" : "") + ($("overlay-new").checked ? "n" : "") || "-";
+    const opts = ($("dark").checked ? "d" : "") + ($("overlay-new").checked ? "n" : "") + ({ strava: "s", "strava-unseen": "u" }[$("strava").value] || "") || "-";
     history.replaceState(null, "", `#${map.getZoom()}/${c.lat.toFixed(5)}/${c.lng.toFixed(5)}/${encodeURIComponent($("layer").value)}/${opts}`);
-    if (!player.active) message(!info.bounds ? T.empty : map.getZoom() < minZoom ? T.zoom(minZoom, 19) : "");
+    if (!player.active) message(!info.bounds ? T.empty : map.getZoom() < minZoom ? T.zoom(minZoom, 19) : stravaDown ? T.stravaError : "");
   }
   function update() {
     document.documentElement.classList.toggle("dark", $("dark").checked);
@@ -107,7 +134,10 @@ async function main() {
     const ids = [$("layer").value];
     if (player.active) ids.length = 0;  // l'animation dessine elle-même les traces
     else if ($("overlay-new").checked && fresh.id !== ids[0]) ids.push(fresh.id);
-    shown = ids.map((id) => tiles(id).addTo(map));
+    stravaDown = false;
+    const under = player.active ? [] : stravaTiles();
+    shown = [...under, ...ids.map(tiles)];
+    shown.forEach((l) => l.addTo(map));
     remember();
   }
   // l'animation suit la couche choisie : son année, ou son sport dans l'année du lecteur

@@ -10,8 +10,8 @@ function createRoutes(map, { base, T, config, message, changed }) {
   const routes = { active: false };
   if (!config) return routes;
   const R = T.routes;
-  let shape = Object.keys(config.shapes)[0], strokes = [], job = null, poll = 0, result = null;
-  let marker = null, line = null, outline = null;
+  let shape = Object.keys(config.shapes)[0], strokes = [], closed = { draw: true, text: false }, job = null, poll = 0, result = null;
+  let marker = null, arrival = null, line = null, outline = null;
 
   // ---------- formulaire ----------
 
@@ -26,7 +26,8 @@ function createRoutes(map, { base, T, config, message, changed }) {
 
   const icon = (points) => `<svg viewBox="-1.2 -1.2 2.4 2.4" aria-hidden="true"><path d="M${points.map(([x, y]) => `${x} ${-y}`).join("L")}Z"/></svg>`;
   const pencil = [[-1, -1], [-.85, -.45], [.55, .95], [.95, .55], [-.45, -.85]];
-  for (const [id, points] of [...Object.entries(config.shapes), ["draw", pencil]]) {
+  const letters = [[-1, -.8], [-.45, .8], [.1, -.8], [-.17, 0], [-.73, 0], [-.17, 0], [.1, -.8], [.4, -.8], [.4, .8], [.9, .55], [.9, .2], [.4, .05], [1, -.2], [1, -.6], [.4, -.8], [.1, -.8], [-.45, .8]];
+  for (const [id, points] of [["text", letters], ["draw", pencil], ...Object.entries(config.shapes)]) {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "shape";
@@ -37,6 +38,16 @@ function createRoutes(map, { base, T, config, message, changed }) {
     el("route-shapes").append(b);
   }
 
+  // texte et main levée : la forme n'est pas forcément une boucle
+  const free = () => shape === "draw" || shape === "text";
+  const loop = () => !free() || closed[shape];
+  const typed = () => [...el("route-text").value.replace(/<3/g, "♥").replace(/\s|\ufe0f/g, "")];
+
+  function ready() {
+    if (shape === "text") return typed().length >= 1 && typed().length <= config.chars;
+    return shape !== "draw" || strokes.flat().length > 2;
+  }
+
   function render() {
     const running = !!job && job.status === "running";
     el("route-setup").hidden = running || !!result;
@@ -44,44 +55,107 @@ function createRoutes(map, { base, T, config, message, changed }) {
     el("route-results").hidden = running || !result;
     for (const b of el("route-shapes").children) b.setAttribute("aria-pressed", b.dataset.shape === shape);
     el("route-pad-box").hidden = shape !== "draw";
+    el("route-text-box").hidden = shape !== "text";
+    el("route-ends").hidden = !free();
+    for (const b of el("route-ends").children) b.setAttribute("aria-pressed", (b.dataset.closed === "1") === loop());
+    el("route-text-hint").textContent = R.textHint(3 * Math.max(1, Math.min(config.chars, typed().length)));
+    el("route-undo").disabled = el("route-clear").disabled = !strokes.length;
     if (shape === "draw") drawPad();
     el("route-km-value").textContent = `${el("route-km").value} km`;
-    el("route-search").disabled = shape === "draw" && strokes.length < 8;
+    el("route-search").disabled = !ready();
   }
 
   // ---------- main levée ----------
 
+  // Plusieurs traits s'enchaînent, et un simple toucher ajoute un point : lever le doigt ne perd
+  // rien. Le lissage s'applique à l'ensemble et se règle après coup.
   const pad = el("route-pad"), ctx = pad.getContext("2d");
   let drawing = false;
+
+  function smoothed() {
+    let p = strokes.flat();
+    if (p.length < 3) return p;
+    const loops = closed.draw;
+    if (loops) p = [...p, p[0]];
+    const at = [0];
+    for (let i = 1; i < p.length; i++) at.push(at[i - 1] + Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]));
+    const total = at[at.length - 1], level = Number(el("route-smooth").value), n = 180;
+    if (!level || !total) return strokes.flat();
+    const even = [];
+    for (let k = 0, i = 1; k < n; k++) {
+      const d = (total * k) / (loops ? n : n - 1);
+      while (i < p.length - 1 && at[i] < d) i++;
+      const f = (d - at[i - 1]) / (at[i] - at[i - 1] || 1);
+      even.push([p[i - 1][0] + f * (p[i][0] - p[i - 1][0]), p[i - 1][1] + f * (p[i][1] - p[i - 1][1])]);
+    }
+    const reach = Math.ceil(level * 2.5);
+    return even.map((_, k) => {
+      // aller simple : la fenêtre rétrécit aux deux bouts, qui restent à leur place
+      const r = loops ? reach : Math.min(reach, k, n - 1 - k);
+      let x = 0, y = 0, sum = 0;
+      for (let j = -r; j <= r; j++) {
+        const w = Math.exp((-j * j) / (2 * level * level)), q = even[(k + j + n) % n];
+        x += w * q[0]; y += w * q[1]; sum += w;
+      }
+      return [x / sum, y / sum];
+    });
+  }
+
+  function trace(points, color, width) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    points.forEach(([x, y]) => ctx.lineTo(x, y));
+    if (points.length === 1) ctx.lineTo(points[0][0], points[0][1]);
+    ctx.stroke();
+  }
   function drawPad() {
-    const size = pad.clientWidth || 220, dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const size = pad.clientWidth || 280, dpr = Math.min(window.devicePixelRatio || 1, 2);
     pad.width = pad.height = size * dpr;
     ctx.setTransform(size * dpr, 0, 0, size * dpr, 0, 0);  // coordonnées de 0 à 1
     ctx.lineJoin = ctx.lineCap = "round";
-    ctx.strokeStyle = ROUTE_COLOR;
-    if (!strokes.length) return;
-    ctx.lineWidth = 0.018;
-    ctx.beginPath();
-    strokes.forEach(([x, y]) => ctx.lineTo(x, y));
-    ctx.stroke();
-    if (drawing) return;
-    ctx.setLineDash([0.02, 0.03]);  // la boucle se referme toute seule
-    ctx.beginPath();
-    ctx.moveTo(...strokes[strokes.length - 1]);
-    ctx.lineTo(...strokes[0]);
-    ctx.stroke();
-    ctx.setLineDash([]);
+    const raw = strokes.flat();
+    if (!raw.length) return;
+    trace(raw, "rgba(128, 140, 160, .55)", 0.008);
+    const p = drawing ? raw : smoothed();
+    if (!drawing && closed.draw && p.length > 2) {
+      ctx.setLineDash(Number(el("route-smooth").value) ? [] : [0.02, 0.03]);  // la boucle se referme toute seule
+      trace([p[p.length - 1], p[0]], ROUTE_COLOR, 0.014);
+      ctx.setLineDash([]);
+    }
+    trace(p, ROUTE_COLOR, 0.014);
+    if (!closed.draw) for (const [x, y] of [p[0], p[p.length - 1]]) trace([[x, y]], ROUTE_COLOR, 0.04);
   }
   function add(e) {
-    const box = pad.getBoundingClientRect(), last = strokes[strokes.length - 1];
+    const box = pad.getBoundingClientRect(), stroke = strokes[strokes.length - 1], last = stroke[stroke.length - 1];
     const clamp = (v) => Math.min(1, Math.max(0, v));
     const p = [clamp((e.clientX - box.left) / box.width), clamp((e.clientY - box.top) / box.height)];
-    if (strokes.length < 1500 && (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) > 0.008)) strokes.push(p);
+    if (strokes.flat().length < 1500 && (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) > 0.008)) stroke.push(p);
     drawPad();
   }
-  pad.addEventListener("pointerdown", (e) => { drawing = true; strokes = []; pad.setPointerCapture(e.pointerId); add(e); });
-  pad.addEventListener("pointermove", (e) => { if (drawing) add(e); });
-  for (const type of ["pointerup", "pointercancel"]) pad.addEventListener(type, () => { drawing = false; render(); });
+  function endStroke() {
+    if (!drawing) return;
+    drawing = false;
+    render();
+  }
+  pad.addEventListener("pointerdown", (e) => { if (!e.isPrimary) return; drawing = true; strokes.push([]); pad.setPointerCapture(e.pointerId); add(e); });
+  pad.addEventListener("pointermove", (e) => { if (drawing && e.isPrimary) add(e); });
+  for (const type of ["pointerup", "pointercancel"]) pad.addEventListener(type, endStroke);
+  el("route-undo").addEventListener("click", () => { strokes.pop(); render(); });
+  el("route-clear").addEventListener("click", () => { strokes = []; render(); });
+  el("route-smooth").addEventListener("input", drawPad);
+
+  // ---------- texte ----------
+
+  el("route-text").placeholder = R.textPlaceholder;
+  el("route-text").addEventListener("input", render);
+  el("route-heart").addEventListener("click", () => {
+    const input = el("route-text");
+    if (typed().length < config.chars) input.setRangeText("♥", input.selectionStart, input.selectionEnd, "end");
+    input.focus();
+    render();
+  });
+  for (const b of el("route-ends").children) b.addEventListener("click", () => { closed[shape] = b.dataset.closed === "1"; render(); });
 
   // ---------- départ ----------
 
@@ -126,8 +200,9 @@ function createRoutes(map, { base, T, config, message, changed }) {
 
   async function start() {
     const at = marker.getLatLng();
-    const body = { lat: at.lat, lon: at.lng, km: Number(el("route-km").value), prefer: el("route-prefer").value, name: R.shapes[shape === "draw" ? "drawing" : shape] };
-    if (shape === "draw") body.drawing = strokes.map(([x, y]) => [x, -y]);
+    const body = { lat: at.lat, lon: at.lng, km: Number(el("route-km").value), prefer: el("route-prefer").value, name: shape === "text" ? typed().join("").toUpperCase() : R.shapes[shape === "draw" ? "drawing" : shape], closed: loop() };
+    if (shape === "draw") body.drawing = smoothed().map(([x, y]) => [x, -y]);
+    else if (shape === "text") body.text = typed().join("");
     else body.shape = shape;
     note("");
     clearRoute();
@@ -206,14 +281,15 @@ function createRoutes(map, { base, T, config, message, changed }) {
       L.polyline(r.path, { color: "#fff", weight: 8, opacity: 0.85, interactive: false }),
       L.polyline(r.path, { color: ROUTE_COLOR, weight: 5, interactive: false }),
     ]).addTo(map);
-    el("route-detail").textContent = R.gap(r.gap) + (result.prefer === "unseen" ? ` · ${R.liked.unseen(Math.round(r.liked * 100))}` : "");
+    if (!result.closed) arrival = L.marker(r.path[r.path.length - 1], { title: R.arrival, interactive: false, icon: L.divIcon({ className: "route-arrival", iconSize: [22, 22] }) }).addTo(map);
+    el("route-detail").textContent = R.gap(r.gap) + (result.closed ? "" : ` · ${R.finish(number(r.back / 1000, 1))}`) + (result.prefer === "unseen" ? ` · ${R.liked.unseen(Math.round(r.liked * 100))}` : "");
     el("route-gpx").href = `${base}/map/routes/${result.id}/${i + 1}.gpx`;
     map.fitBounds(L.latLngBounds(r.path).extend(L.latLngBounds(r.outline)), { paddingTopLeft: [24, 24], paddingBottomRight: [24, el("route").offsetHeight + 36] });
   }
 
   function clearLines() {
-    for (const layer of [line, outline]) if (layer) map.removeLayer(layer);
-    line = outline = null;
+    for (const layer of [line, outline, arrival]) if (layer) map.removeLayer(layer);
+    line = outline = arrival = null;
   }
   function clearRoute() { clearLines(); result = null; }
 

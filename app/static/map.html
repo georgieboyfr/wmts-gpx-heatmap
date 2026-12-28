@@ -25,7 +25,17 @@
   <div id="route-setup">
     <div class="route-line"><span class="hint" data-t="startHint"></span><button type="button" id="route-here" data-t="here"></button></div>
     <div id="route-shapes" class="shapes"></div>
-    <div id="route-pad-box" class="pad-box" hidden><canvas id="route-pad"></canvas><p class="hint" data-t="padHint"></p></div>
+    <div id="route-text-box" hidden>
+      <div class="route-line"><input type="text" id="route-text" maxlength="8" autocapitalize="characters" autocomplete="off" spellcheck="false"><button type="button" id="route-heart">♥</button></div>
+      <p id="route-text-hint" class="hint"></p>
+    </div>
+    <div id="route-pad-box" class="pad-box" hidden>
+      <canvas id="route-pad"></canvas>
+      <p class="hint" data-t="padHint"></p>
+      <div class="route-line"><button type="button" id="route-undo" data-t="undo"></button><button type="button" id="route-clear" data-t="clear"></button></div>
+      <label class="route-line"><span data-t="smooth"></span><input type="range" id="route-smooth" min="0" max="10" step="1" value="4"></label>
+    </div>
+    <div id="route-ends" class="ends" hidden><button type="button" data-closed="1" data-t="loop"></button><button type="button" data-closed="0" data-t="oneWay"></button></div>
     <label class="route-line"><span data-t="distance"></span><input type="range" id="route-km" step="0.5"><output id="route-km-value"></output></label>
     <label class="route-line"><span data-t="preferLabel"></span><select id="route-prefer"></select></label>
     <button type="button" id="route-search" class="main" data-t="search"></button>

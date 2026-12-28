@@ -100,6 +100,10 @@ def parse(data):
     return ids[used], lat[used], lon[used], new[pos].T.astype(np.int32), w
 
 
+class AreaTooLarge(OsmError):
+    pass
+
+
 class OsmPaths:
     def __init__(self, folder, urls=DEFAULT_URLS):
         self.folder = Path(folder)
@@ -116,7 +120,7 @@ class OsmPaths:
         """Réseau couvrant la zone, réduit à elle : (lat, lon, arêtes, gêne)."""
         cells = self.cells(south, west, north, east)
         if len(cells) > MAX_CELLS:
-            raise OsmError("zone trop étendue")
+            raise AreaTooLarge("zone trop étendue")
         with self._lock:
             progress.phase("paths", len(cells))
             parts = []

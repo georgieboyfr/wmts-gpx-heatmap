@@ -25,7 +25,7 @@ from scipy import ndimage
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
-from . import novelty, osm
+from . import lettering, novelty, osm
 from .heatmap import HeatmapEngine
 from .jobs import JobCancelled
 
@@ -36,6 +36,7 @@ MAX_ROUTES = 5
 PATH_CAP = 60_000
 OUTLINE = 200  # points du dessin renvoyés à la carte
 ROTATION = 0.32  # radians : au-delà, un cœur ou un sapin paraît couché
+TEXT_ROTATION = 0.2
 START_REACH_M = 400
 KEEP_JOBS = 5
 PREFERENCES = ("popular", "unseen", "none")
@@ -43,6 +44,19 @@ M_LAT = 111_130.0
 
 
 # ---------- formes ----------
+
+def _smooth(p, n=8):
+    """Courbe fermée passant par tous les points (Catmull-Rom)."""
+    p = np.array(p, dtype=np.float64)
+    a, b, c, d = np.roll(p, 1, axis=0), p, np.roll(p, -1, axis=0), np.roll(p, -2, axis=0)
+    t = np.linspace(0, 1, n, endpoint=False)[:, None, None]
+    curve = .5 * (2 * b + (c - a) * t + (2 * a - 5 * b + 4 * c - d) * t ** 2 + (3 * b - 3 * c + d - a) * t ** 3)
+    return curve.transpose(1, 0, 2).reshape(-1, 2)
+
+
+def _mirror(right):
+    return [*right, *[(-x, y) for x, y in reversed(right) if abs(x) > 1e-9]]
+
 
 def _shapes():
     t = np.linspace(0, 2 * np.pi, 120, endpoint=False)
@@ -55,7 +69,30 @@ def _shapes():
     tree = np.array([(0, 1.5), *side, *[(-x, y) for x, y in reversed(side)]])
     outer, inner = np.radians(np.linspace(55, 305, 60)), np.radians(np.linspace(283, 77, 45))
     moon = np.r_[np.c_[np.cos(outer), np.sin(outer)], np.c_[.45 + .84 * np.cos(inner), .84 * np.sin(inner)]]
-    return {"heart": heart, "star": star, "cat": cat, "fish": fish, "tree": tree, "moon": moon}
+    rabbit = _smooth(_mirror([(0, .55), (.2, .6), (.3, 1.2), (.45, 1.75), (.68, 1.7), (.7, 1.2), (.55, .5), (.85, .1), (.85, -.4), (.5, -.85), (0, -1)]))
+    duck = _smooth([(-1.35, .62), (-1, .78), (-.85, 1.1), (-.5, 1.25), (-.15, 1.05), (-.08, .7), (-.2, .35), (.1, .15), (.6, .2), (1, .35),
+                    (1.4, .6), (1.3, .05), (1, -.5), (.4, -.75), (-.3, -.75), (-.8, -.45), (-.95, -.05), (-.8, .35), (-.95, .52)])
+    butterfly = _smooth(_mirror([(0, .35), (.25, .75), (.75, 1.1), (1.25, .95), (1.2, .4), (.75, .02), (1, -.3), (.9, -.8), (.5, -.95), (.2, -.55), (0, -.4)]))
+    whale = _smooth([(-1.5, 0), (-1.3, .5), (-.7, .75), (0, .65), (.6, .25), (1.05, .15), (1.2, .55), (.95, 1), (1.35, .85), (1.75, 1),
+                     (1.5, .5), (1.35, -.05), (.9, -.5), (.2, -.75), (-.7, -.75), (-1.3, -.5)])
+    dino = np.array([(-1.6, .95), (-1.45, 1.25), (-1, 1.3), (-.75, 1.05), (-.55, .35), (-.1, .55), (.4, .5), (.8, .15), (1.7, -.25), (.95, -.25),
+                     (.7, -.4), (.7, -1), (.35, -1), (.3, -.5), (-.3, -.5), (-.35, -1), (-.7, -1), (-.75, -.3), (-1, .3), (-1.1, .85)])
+    circle = np.c_[np.cos(t), np.sin(t)]
+    flower = circle * (1 + .32 * np.cos(5 * (t - np.pi / 2)))[:, None]
+    clover = circle * (.25 + np.abs(np.cos(1.5 * (t - np.pi / 2))) ** .6)[:, None]
+    half = np.linspace(0, np.pi, 30)
+    mushroom = np.r_[np.c_[1.15 * np.cos(half), 1.05 * np.sin(half)], [(-1, -.18), (-.32, -.18), (-.42, -1), (.42, -1), (.32, -.18), (1, -.18)]]
+    house = np.array([(-1.2, .2), (0, 1.2), (.45, .82), (.45, 1.15), (.75, 1.15), (.75, .57), (1.2, .2), (.9, .2), (.9, -1), (-.9, -1), (-.9, .2)])
+    boat = np.array([(-1.3, -.4), (-.05, -.4), (-.05, 1.3), (1.05, -.2), (.1, -.2), (.1, -.4), (1.4, -.4), (.95, -1), (-.85, -1)])
+    rocket = np.array(_mirror([(0, 1.6), (.3, 1.2), (.42, .7), (.42, -.1), (.85, -.6), (.85, -1.05), (.35, -.75), (0, -1.2)]))
+    bolt = np.array([(.25, 1.4), (-.75, -.15), (-.1, -.15), (-.45, -1.4), (.8, .35), (.12, .35), (.75, 1.4)])
+    crown = np.array([(-1.2, .75), (-.6, .1), (0, 1), (.6, .1), (1.2, .75), (.95, -.8), (-.95, -.8)])
+    head, body = np.radians(np.linspace(-52, 232, 30)), np.radians(np.linspace(130, 410, 40))
+    snowman = np.r_[np.c_[.5 * np.cos(head), .75 + .5 * np.sin(head)], np.c_[.85 * np.cos(body), .85 * np.sin(body) - .4]]
+    infinity = np.c_[1.4 * np.cos(t), 1.6 * np.sin(t) * np.cos(t)] / (1 + np.sin(t) ** 2)[:, None]
+    return {"heart": heart, "star": star, "cat": cat, "rabbit": rabbit, "duck": duck, "fish": fish, "whale": whale, "butterfly": butterfly,
+            "dino": dino, "flower": flower, "clover": clover, "mushroom": mushroom, "tree": tree, "snowman": snowman, "moon": moon,
+            "bolt": bolt, "house": house, "boat": boat, "rocket": rocket, "crown": crown, "infinity": infinity}
 
 
 def _normalized(points):
@@ -66,28 +103,37 @@ def _normalized(points):
 SHAPES = {k: _normalized(v) for k, v in _shapes().items()}
 
 
-def from_drawing(points):
-    """Dessin à main levée -> contour fermé, régulier et débarrassé des tremblements."""
+def from_drawing(points, closed=True):
+    """Dessin à main levée -> tracé régulier et débarrassé des tremblements, refermé si demandé."""
     p = np.asarray(points, dtype=np.float64)
-    if p.ndim != 2 or p.shape[1] != 2 or not 3 <= len(p) <= 2000 or not np.isfinite(p).all() or np.abs(p).max() > 1e6:
+    if p.ndim != 2 or p.shape[1] != 2 or not (3 if closed else 2) <= len(p) <= 2000 or not np.isfinite(p).all() or np.abs(p).max() > 1e6:
         raise ValueError("Dessin invalide")
-    p = np.r_[p, p[:1]]
+    if closed:
+        p = np.r_[p, p[:1]]
     length = np.r_[0, np.cumsum(np.hypot(*np.diff(p, axis=0).T))]
     extent = np.ptp(p, axis=0).max()
-    if extent <= 0 or np.ptp(p, axis=0).min() < extent * 0.05:
+    if extent <= 0 or closed and np.ptp(p, axis=0).min() < extent * 0.05:
         raise ValueError("Dessin trop plat : trace une forme qui se referme")
     if length[-1] > extent * 15:
         raise ValueError("Dessin trop compliqué : essaie une forme plus simple")
-    at = np.linspace(0, length[-1], 240, endpoint=False)
+    at = np.linspace(0, length[-1], 240, endpoint=not closed)
     p = np.c_[np.interp(at, length, p[:, 0]), np.interp(at, length, p[:, 1])]
-    return _normalized(ndimage.gaussian_filter1d(p, 1.2, axis=0, mode="wrap"))
+    return _normalized(ndimage.gaussian_filter1d(p, 1.0, axis=0, mode="wrap" if closed else "nearest"))
 
 
-def _reach(shape):
-    """Plus grande distance entre deux points du dessin, pour un contour de longueur 1."""
-    closed = np.r_[shape, shape[:1]]
-    perimeter = np.hypot(*np.diff(closed, axis=0).T).sum()
-    return max(np.hypot(*(shape - p).T).max() for p in shape) / perimeter
+def _reach(shape, closed, rotation, target_m):
+    """Cadre (ouest, sud, est, nord, en mètres depuis le départ) de toutes les poses à essayer."""
+    line = np.r_[shape, shape[:1]] if closed else shape
+    scale = 1.06 * target_m / np.hypot(*np.diff(line, axis=0).T).sum()
+    anchors = shape if closed else shape[[0, -1]]
+    boxes = []
+    for a in np.linspace(-rotation, rotation, 7):
+        turned = shape @ np.array([[math.cos(a), math.sin(a)], [-math.sin(a), math.cos(a)]]) * scale
+        base = anchors @ np.array([[math.cos(a), math.sin(a)], [-math.sin(a), math.cos(a)]]) * scale
+        boxes.append([*(turned.min(axis=0) - base.max(axis=0)), *(turned.max(axis=0) - base.min(axis=0))])
+    boxes = np.array(boxes)
+    margin = 300 if closed else 500
+    return (*(boxes[:, :2].min(axis=0) - margin), *(boxes[:, 2:].max(axis=0) + margin))
 
 
 # ---------- moteur C++ ----------
@@ -127,7 +173,7 @@ def available():
         return False
 
 
-def search(x, y, edges, length, weight, liked, shape, start, target_m, threads, state):
+def search(x, y, edges, length, weight, liked, shape, closed, retraced, start, target_m, rotation, threads, state):
     """Meilleurs parcours : liste de {length, gap, liked, path (indices), outline (x, y)}."""
     f, i = np.float32, np.int32
 
@@ -143,7 +189,7 @@ def search(x, y, edges, length, weight, liked, shape, start, target_m, threads, 
     fn = _library().gpsart_search
     fn.restype = ci
     n = fn(ci(len(x)), ptr(x, cf), ptr(y, cf), ci(len(a)), ptr(a, ci), ptr(b, ci), ptr(length, cf), ptr(weight, cf), ptr(liked, cf),
-           ci(len(shape)), ptr(shape, ctypes.c_double), ci(int(start)), cf(target_m), cf(ROTATION), ci(threads), ptr(state, ci),
+           ci(len(shape)), ptr(shape, ctypes.c_double), ci(int(start)), cf(target_m), ci(int(closed)), cf(retraced), cf(rotation), ci(threads), ptr(state, ci),
            ci(MAX_ROUTES), ci(PATH_CAP), ptr(metrics, cf), ptr(sizes, ci), ptr(paths, ci), ci(OUTLINE), ptr(outline, cf))
     if n < 0:
         raise JobCancelled()
@@ -217,12 +263,13 @@ class RouteError(Exception):
         self.code = code
 
 
-def find_routes(paths, lat, lon, km, shape, prefer, points, relay, threads, progress, state):
+def find_routes(paths, lat, lon, km, shape, prefer, points, relay, threads, progress, state, closed=True, retraced=0.0, rotation=ROTATION):
     m_lon = M_LAT * 1.0017 * math.cos(math.radians(lat))
-    radius = _reach(shape) * km * 1000 + 300
-    dlat, dlon = radius / M_LAT, radius / m_lon
+    west, south, east, north = _reach(shape, closed, rotation, km * 1000)
     try:
-        nlat, nlon, edges, weight = paths.load(lat - dlat, lon - dlon, lat + dlat, lon + dlon, progress)
+        nlat, nlon, edges, weight = paths.load(lat + south / M_LAT, lon + west / m_lon, lat + north / M_LAT, lon + east / m_lon, progress)
+    except osm.AreaTooLarge:
+        raise RouteError("large")
     except osm.OsmError as e:
         log.warning("Chemins OpenStreetMap indisponibles : %s", e)
         raise RouteError("paths")
@@ -250,14 +297,17 @@ def find_routes(paths, lat, lon, km, shape, prefer, points, relay, threads, prog
         liked = 1.0 - already_taken(points, mlat, mlon)
         weight, applied = weight * (1.5 - 0.5 * liked), "unseen"
     progress.phase("search")
-    routes = search(x, y, edges, length, weight, liked, shape, start, km * 1000, threads, state)
+    routes = search(x, y, edges, length, weight, liked, shape, closed, retraced, start, km * 1000, rotation, threads, state)
     if not routes:
         raise RouteError("nothing")
 
     def place(px, py):
         return [[round(lat + float(v) / M_LAT, 6), round(lon + float(u) / m_lon, 6)] for u, v in zip(px, py)]
-    return {"prefer": applied, "routes": [{
-        "km": round(r["length"] / 1000, 2), "gap": round(r["gap"]), "liked": round(r["liked"], 2),
+    def back(r):  # distance à vol d'oiseau entre l'arrivée et le départ
+        a, b = r["path"][0], r["path"][-1]
+        return round(math.hypot(x[a] - x[b], y[a] - y[b]))
+    return {"prefer": applied, "closed": closed, "routes": [{
+        "km": round(r["length"] / 1000, 2), "gap": round(r["gap"]), "liked": round(r["liked"], 2), "back": back(r),
         "path": place(x[r["path"]], y[r["path"]]), "outline": place(*r["outline"].T)} for r in routes]}
 
 

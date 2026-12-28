@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.0 — 2026-12-28
+
+### Features
+- **Draw a route: text.** Up to 4 letters, digits or ♥ (`LOVE`, `2027`, `J♥M`), drawn in one continuous line.
+- **One way or loop**, for text and freehand drawings. A one-way route shows its finish, and how far it is from the start.
+- **15 more shapes**: rabbit, duck, whale, butterfly, dinosaur, flower, clover, mushroom, snowman, lightning, house, boat, rocket, crown and infinity.
+- **Easier freehand drawing**: larger pad, adjustable smoothing, strokes that carry on after lifting the finger, a tap to add a point, undo.
+
 ## 1.4.0 — 2026-12-27
 
 ### Features

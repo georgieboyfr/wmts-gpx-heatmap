@@ -17,7 +17,9 @@
 
 namespace {
 struct Edge { int to; float len, weight, liked; };
-struct Pose { float perimeter, rotation, anchor, aspect, shear; };
+// anchor : point du dessin posé sur le départ (boucle) ; pour un aller simple, 0 ou 1 = sens du tracé.
+// dx, dy : décalage du dessin par rapport au départ (aller simple)
+struct Pose { float perimeter, rotation, anchor, aspect, shear, dx = 0, dy = 0; };
 struct Route { Pose pose; float cost = 1e9f, length = 0, rms = 0, liked = 0; std::vector<int> path; };
 typedef std::pair<float, int64_t> Item;
 const int64_t MAX_STEPS = 4096;
@@ -38,7 +40,7 @@ struct Search {
   int n; const float *X, *Y;
   std::vector<int> off; std::vector<Edge> edges;
   std::vector<std::pair<double, double>> drawing;
-  int start; float target;
+  int start; float target; bool closed; float retraced;  // part du dessin où l'on repasse sur ses pas
 
   void place(const Pose &p, std::vector<float> &px, std::vector<float> &py) const {
     int q = drawing.size();
@@ -48,18 +50,19 @@ struct Search {
       double u = drawing[i].first * p.aspect + p.shear * drawing[i].second, v = drawing[i].second / p.aspect;
       x[i] = u * co - v * si; y[i] = u * si + v * co;
     }
-    for (int i = 0; i < q; i++) { int j = (i + 1) % q; c[i + 1] = c[i] + hypot(x[j] - x[i], y[j] - y[i]); }
-    double scale = p.perimeter / c[q];
+    const int sides = closed ? q : q - 1;
+    for (int i = 0; i < sides; i++) { int j = (i + 1) % q; c[i + 1] = c[i] + hypot(x[j] - x[i], y[j] - y[i]); }
+    double scale = p.perimeter / c[sides];
     int K = std::min<int>(std::lround(p.perimeter / step()), MAX_STEPS - 1);
     px.resize(K + 1); py.resize(K + 1);
     for (int k = 0; k <= K; k++) {
-      double a = fmod(p.anchor + (double)k / K, 1.0) * c[q];
-      int i = std::min<int>(std::max<int>(std::upper_bound(c.begin(), c.end(), a) - c.begin() - 1, 0), q - 1), j = (i + 1) % q;
+      double at = (double)k / K, a = (closed ? fmod(p.anchor + at, 1.0) : p.anchor > .5f ? 1 - at : at) * c[sides];
+      int i = std::min<int>(std::max<int>(std::upper_bound(c.begin(), c.begin() + sides + 1, a) - c.begin() - 1, 0), sides - 1), j = (i + 1) % q;
       double f = (a - c[i]) / std::max(1e-9, c[i + 1] - c[i]);
       px[k] = scale * (x[i] + f * (x[j] - x[i])); py[k] = scale * (y[i] + f * (y[j] - y[i]));
     }
     double ox = px[0], oy = py[0];
-    for (int k = 0; k <= K; k++) { px[k] += X[start] - ox; py[k] += Y[start] - oy; }
+    for (int k = 0; k <= K; k++) { px[k] += X[start] - ox + p.dx; py[k] += Y[start] - oy + p.dy; }
   }
   float step() const { return std::min(20.f, std::max(6.f, target / 650)); }
 
@@ -88,13 +91,13 @@ struct Search {
       float d = it.first; int64_t state = it.second;
       if (d > t.dist[t.slot(state)] + 1e-3f) continue;
       int u = state / MAX_STEPS, k = state % MAX_STEPS;
-      if (u == start && k == K) { last = state; break; }
+      if (k == K && (!closed || u == start)) { last = state; break; }
       for (int e = off[u]; e < off[u + 1]; e++) {
         const Edge &E = edges[e]; int v = E.to;
         // l'avancement ne recule jamais et ne va pas plus vite que le chemin parcouru
         int hi = std::min(K, k + (int)std::ceil(E.len / ds * 1.6f) + 1), at = k; float best = 1e18f;
         for (int j = k; j <= hi; j++) { float dx = X[v] - px[j], dy = Y[v] - py[j], q = dx * dx + dy * dy; if (q < best) { best = q; at = j; } }
-        if (v == start && k > K - closing) { best = 0; at = K; }
+        if (closed && v == start && k > K - closing) { best = 0; at = K; }
         if (best > reach2) continue;
         int b = std::min(at + 1, K), a = std::max(b - 2, 0);
         float tx = px[b] - px[a], ty = py[b] - py[a];
@@ -133,7 +136,7 @@ struct Search {
     double one = gap(qx, qy, px, py), two = gap(px, py, qx, qy);
     r.length = length; r.rms = std::sqrt((one + two) / 2); r.liked = liked / length;
     double off_target = std::max(0.0, std::fabs(length - target) / target - .02);
-    r.cost = (r.rms + .25 * std::sqrt(worst)) * 1e4 / pose.perimeter + 400 * off_target + 150 * twice / length + 25 * (1 - r.liked)
+    r.cost = (r.rms + .25 * std::sqrt(worst)) * 1e4 / pose.perimeter + 400 * off_target + 150 * std::max(0.0, twice / length - retraced) + 25 * (1 - r.liked)
       + 40 * std::fabs(pose.rotation) + 60 * std::fabs(std::log(pose.aspect)) + 60 * std::fabs(pose.shear);
     return r;
   }
@@ -145,9 +148,9 @@ bool better(const Route &a, const Route &b) { return a.cost < b.cost; }
 extern "C" {
 // state : [fait, total, annulation demandée]. Rend le nombre de parcours trouvés (-1 : annulé).
 int gpsart_search(int n, const float *X, const float *Y, int m, const int *A, const int *B, const float *len, const float *weight,
-                  const float *liked, int q, const double *shape, int start, float target, float max_rotation, int threads,
+                  const float *liked, int q, const double *shape, int start, float target, int closed, float retraced, float max_rotation, int threads,
                   volatile int *state, int max_routes, int path_cap, float *metrics, int *path_len, int *paths, int shape_n, float *placed) {
-  Search s; s.n = n; s.X = X; s.Y = Y; s.start = start; s.target = target;
+  Search s; s.n = n; s.X = X; s.Y = Y; s.start = start; s.target = target; s.closed = closed; s.retraced = retraced;
   s.off.assign(n + 1, 0); s.edges.resize(2 * (size_t)m);
   for (int i = 0; i < m; i++) { s.off[A[i] + 1]++; s.off[B[i] + 1]++; }
   for (int i = 0; i < n; i++) s.off[i + 1] += s.off[i];
@@ -169,15 +172,22 @@ int gpsart_search(int n, const float *X, const float *Y, int m, const int *A, co
   state[1] = PROBES + ANCHORS * ROTATIONS * SIZES + KEEP * REFINE;
   // de combien les vrais chemins rallongent-ils le dessin ici ? La taille à essayer en dépend
   std::vector<Route> probes(PROBES);
-  parallel(PROBES, [&](int i, Table &t) { probes[i] = s.solve({.82f * target, 0, (float)i / PROBES, 1, 0}, t); tick(); });
+  parallel(PROBES, [&](int i, Table &t) { probes[i] = s.solve({.82f * target, closed ? 0 : max_rotation * (i / 2 - 6) / 6, closed ? (float)i / PROBES : i % 2, 1, 0}, t); tick(); });
   std::vector<float> detours;
   for (auto &r : probes) if (r.length > 0) detours.push_back(r.length / r.pose.perimeter);
   std::sort(detours.begin(), detours.end());
   float fit = detours.empty() ? .8f : 1 / std::min(1.8f, std::max(1.f, detours[detours.size() / 2]));
 
   std::vector<Pose> poses;
-  for (float f : {.94f, 1.f, 1.06f}) for (int r = 0; r < ROTATIONS; r++) for (int a = 0; a < ANCHORS; a++)
-    poses.push_back({f * fit * target, max_rotation * (r - ROTATIONS / 2) / (ROTATIONS / 2), (float)a / ANCHORS, 1, 0});
+  const float slack = std::min(200.f, target / 60);  // aller simple : le dessin peut commencer un peu à côté du départ
+  for (float f : {.94f, 1.f, 1.06f}) for (int r = 0; r < ROTATIONS; r++) for (int a = 0; a < ANCHORS; a++) {
+    Pose p = {f * fit * target, max_rotation * (r - ROTATIONS / 2) / (ROTATIONS / 2), (float)a / ANCHORS, 1, 0};
+    if (!closed) {  // deux sens, 24 décalages en spirale
+      int i = a / 2; float turn = 2.4f * i, far = slack * std::sqrt(i / 23.f);
+      p.anchor = a % 2; p.dx = far * std::cos(turn); p.dy = far * std::sin(turn);
+    }
+    poses.push_back(p);
+  }
   std::vector<Route> all(poses.size());
   parallel(poses.size(), [&](int i, Table &t) { all[i] = s.solve(poses[i], t); tick(); });
   std::sort(all.begin(), all.end(), better);
@@ -186,7 +196,11 @@ int gpsart_search(int n, const float *X, const float *Y, int m, const int *A, co
   for (auto &r : all) {
     if (r.cost > 1e8f || (int)best.size() == KEEP) break;
     bool fresh = true;
-    for (auto &b : best) { float d = std::fabs(b.pose.anchor - r.pose.anchor); if (std::min(d, 1 - d) < .06f) fresh = false; }
+    for (auto &b : best) { 
+      if (closed) { float d = std::fabs(b.pose.anchor - r.pose.anchor); if (std::min(d, 1 - d) < .06f) fresh = false; }
+      else if (b.pose.anchor == r.pose.anchor && std::fabs(b.pose.rotation - r.pose.rotation) < .3f * max_rotation
+               && std::hypot(b.pose.dx - r.pose.dx, b.pose.dy - r.pose.dy) < .5f * slack) fresh = false;
+    }
     if (fresh) best.push_back(r);
   }
   parallel(best.size(), [&](int i, Table &t) {
@@ -195,7 +209,8 @@ int gpsart_search(int n, const float *X, const float *Y, int m, const int *A, co
       Pose p = best[i].pose;
       p.perimeter *= 1 + .025f * s1 * N(gen);
       p.rotation = std::max(-max_rotation, std::min(max_rotation, p.rotation + .05f * s1 * N(gen)));
-      p.anchor = std::fmod(p.anchor + .008f * s1 * N(gen) + 1, 1.f);
+      if (closed) p.anchor = std::fmod(p.anchor + .008f * s1 * N(gen) + 1, 1.f);
+      else { p.dx += .3f * slack * s1 * N(gen); p.dy += .3f * slack * s1 * N(gen); }
       p.aspect *= 1 + .03f * s1 * N(gen); p.shear += .02f * s1 * N(gen);
       Route r = s.solve(p, t);
       if (better(r, best[i])) best[i] = r;

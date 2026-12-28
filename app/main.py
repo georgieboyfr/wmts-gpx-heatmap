@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import __version__, garmin_account, garmin_sync, gpsart, gradients, heatmap, osm, privacy, sports, strava, watcher
+from . import __version__, garmin_account, garmin_sync, gpsart, gradients, heatmap, lettering, osm, privacy, sports, strava, watcher
 from .gpx_utils import is_gpx, normalize_path
 from .jobs import JobCancelled, JobManager, LogBuffer
 from .settings import Settings, load_config
@@ -611,7 +611,7 @@ def map_info():
             "bounds": engine.data_bounds(), "home": engine.home(), "groups": sports.GROUPS,
             "strava": [{"id": strava.LAYER, "zoom": strava_zoom()}, {"id": strava.UNSEEN_LAYER, "zoom": strava_zoom(True)}]
             if strava_relay.enabled else [],
-            "routes": {"km": gpsart.KM, "shapes": {k: v.round(3).tolist() for k, v in gpsart.SHAPES.items()},
+            "routes": {"km": gpsart.KM, "chars": lettering.MAX_CHARS, "shapes": {k: v.round(3).tolist() for k, v in gpsart.SHAPES.items()},
                        "prefer": [p for p in gpsart.PREFERENCES if p != "popular" or strava_relay.enabled]} if routes_enabled() else None,
             "layers": [{"id": ident, "key": key, "kind": kind} for ident, _, key, kind in layers()]}
 
@@ -629,7 +629,9 @@ class RouteBody(BaseModel):
     lon: float = Field(ge=-180, le=180)
     km: float = Field(ge=gpsart.KM[0], le=gpsart.KM[1])
     shape: str | None = None
+    text: str | None = Field(default=None, max_length=20)
     drawing: List[List[float]] | None = Field(default=None, max_length=2000)
+    closed: bool = True  # boucle, ou aller simple (texte et dessin)
     prefer: Literal["popular", "unseen", "none"] = "popular"
     name: str = Field(default="", max_length=60)
 
@@ -639,10 +641,18 @@ def start_route_search(body: RouteBody):
     if not routes_enabled():
         raise HTTPException(404, "Dessin de parcours désactivé")
     try:
-        shape = gpsart.SHAPES[body.shape] if body.shape else gpsart.from_drawing(body.drawing or [])
+        closed, retraced, rotation = body.closed or bool(body.shape), 0.0, gpsart.ROTATION
+        if body.shape:
+            shape = gpsart.SHAPES[body.shape]
+        elif body.text is not None:
+            shape, retraced = lettering.outline(body.text, closed)
+            rotation = gpsart.TEXT_ROTATION  # un mot penché se lit mal
+        else:
+            shape = gpsart.from_drawing(body.drawing or [], closed)
     except (KeyError, ValueError) as e:
         raise HTTPException(400, str(e))
-    job = route_finder.submit(body.name.strip() or "GPS art", lat=body.lat, lon=body.lon, km=body.km, shape=shape,
+    job = route_finder.submit(body.name.strip() or "GPS art", lat=body.lat, lon=body.lon, km=body.km, shape=shape, closed=closed,
+                              retraced=retraced, rotation=rotation,
                               prefer=body.prefer, points=engine.visible_points(), relay=strava_relay)
     if job is None:
         raise HTTPException(409, "Une recherche est déjà en cours")

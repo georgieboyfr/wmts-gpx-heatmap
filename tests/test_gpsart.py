@@ -1,13 +1,14 @@
 import json
 import math
 import os
+import re
 import threading
 import xml.etree.ElementTree as ET
 
 import numpy as np
 import pytest
 
-from app import gpsart, osm
+from app import gpsart, lettering, osm
 from app.jobs import NULL_PROGRESS, JobCancelled
 
 from .conftest import wait_until, write_gpx
@@ -193,3 +194,79 @@ def test_api_cancel(main, client, overpass):  # noqa: F811
     job = ask(client, km=9, drawing=None).json()
     assert client.delete(f"/t/{TOKEN}/map/routes/{job['id']}").json() == {"cancelled": True}
     assert finished(client, job["id"])["status"] == "cancelled"
+
+
+def distance_to_line(p, line):
+    a, d = line[:-1], np.diff(line, axis=0)
+    t = np.clip(((p - a) * d).sum(axis=1) / np.maximum((d ** 2).sum(axis=1), 1e-12), 0, 1)
+    return np.hypot(*(a + t[:, None] * d - p).T).min()
+
+
+def test_every_character_is_drawn_on_the_line():
+    for char, (width, strokes) in lettering.GLYPHS.items():
+        for closed in (False, True):
+            points, twice = lettering.outline(char, closed)
+            for stroke in strokes:  # aucun trait oublié : ses bouts et son milieu sont sur le tracé
+                for a, b in zip(stroke, stroke[1:]):
+                    for p in (a, b, ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)):
+                        assert distance_to_line(np.array(p), points) < 0.002, char
+            assert 0 <= twice < 0.51 and points[:, 0].max() <= width + 0.3
+
+
+def test_text_rules():
+    assert lettering.clean(" é <3 ") == "E♥" and lettering.clean("❤️") == "♥" and lettering.clean("œ") == "OE"
+    for bad in ("", "  ", "TROIS", "A!", None):
+        with pytest.raises(ValueError):
+            lettering.clean(bad)
+    word, _ = lettering.outline("HI", True)
+    assert word[-1][1] == word[-2][1] == lettering.UNDERLINE  # retour sous le mot
+
+
+def test_one_way_text_on_a_grid(tmp_path, overpass):
+    shape, twice = lettering.outline("LU", False)
+    job = gpsart.RouteJob("x")
+    found = gpsart.find_routes(osm.OsmPaths(tmp_path), LAT, LON, 6, shape, "none", None, None, 2, job, job.state,
+                               closed=False, retraced=twice, rotation=gpsart.TEXT_ROTATION)
+    assert found["closed"] is False
+    for r in found["routes"]:
+        assert r["path"][0] == pytest.approx([LAT, LON], abs=1e-4)
+        assert r["back"] > 300 and r["km"] == pytest.approx(6, rel=0.12) and r["gap"] < 60
+
+
+def test_open_drawings_and_large_areas(tmp_path, overpass):
+    line = gpsart.from_drawing([[0, 0], [1, 0]], closed=False)  # une ligne n'est pas une boucle
+    assert np.abs(line).max() == pytest.approx(1)
+    with pytest.raises(ValueError):
+        gpsart.from_drawing([[0, 0], [1, 0], [2, 0]])
+    diagonal, job = gpsart.from_drawing([[0, 0], [1, 1]], closed=False), gpsart.RouteJob("x")
+    with pytest.raises(gpsart.RouteError, match="large"):
+        gpsart.find_routes(osm.OsmPaths(tmp_path), LAT, LON, 25, diagonal, "none", None, None, 1, job, job.state, closed=False)
+
+
+def test_api_text(main, client, overpass):  # noqa: F811
+    main.settings.set_map_token(TOKEN)
+    assert ask(client, shape=None, text="TROP LONG").status_code == 400
+    job = ask(client, shape=None, text="l♥", closed=False, name="L♥").json()
+    done = finished(client, job["id"])
+    assert done["status"] == "done" and done["closed"] is False
+    assert client.get(f"/t/{TOKEN}/map/routes/{job['id']}/1.gpx").status_code == 200
+
+
+def test_page_names_every_shape():
+    page = (gpsart.Path(gpsart.__file__).parent / "static" / "map.js").read_text(encoding="utf-8")
+    for name in gpsart.SHAPES:
+        assert page.count(f"{name}: \"") == 2, name
+
+
+def test_page_labels_are_not_defined_twice():
+    # un doublon dans un objet JavaScript écrase le premier sans rien dire
+    page = (gpsart.Path(gpsart.__file__).parent / "static" / "map.js").read_text(encoding="utf-8")
+    for block in page.split("routes: {")[1:]:
+        flat, depth = "", 0
+        for c in block:
+            depth += (c in "{(") - (c in "})")
+            if depth < 0:
+                break
+            flat += c if depth == 0 else ""
+        keys = re.findall(r"(?:^|,)\s*(\w+):", re.sub(r'"[^"]*"|`[^`]*`', "", flat))
+        assert len(keys) > 20 and len(keys) == len(set(keys)), keys

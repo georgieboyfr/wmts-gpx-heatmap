@@ -142,6 +142,145 @@ struct Search {
   }
 };
 
+// ---------- boucle découverte ----------
+//
+// Réseau réduit à ses carrefours, sur lequel on relie des points de passage posés en rond. Une
+// rue déjà courue « coûte » plus cher, une rue déjà prise dans la boucle bien plus encore.
+struct Street { int a, b; float len, cost, fresh, liked; std::vector<int> nodes; std::vector<std::pair<float, float>> samples; };
+struct Link { int to, street; };
+struct Loop { float score = -1e9f, length = 0, fresh = 0, twice = 0; std::vector<std::pair<int, bool>> streets; };
+struct Plan { float bearing, radius; std::vector<std::pair<float, float>> at; };  // points de passage, en mètres
+
+struct Walker {
+  std::vector<float> dist; std::vector<int> epoch, from, used, trod; std::vector<float> when; int now = 0, lap = 0;
+  Walker(int n, int m, size_t ground) : dist(n), epoch(n, 0), from(n), used(m, 0), trod(ground, 0), when(ground) {}
+};
+
+struct Discovery {
+  std::vector<float> X, Y; std::vector<int> off; std::vector<Link> links; std::vector<Street> streets;
+  int start = -1; float target = 0, cheapest = 1;
+  std::vector<std::vector<int>> cells; float x0 = 0, y0 = 0; int cols = 0, rows = 0;
+  static constexpr float CELL = 150;
+  static constexpr float STEP = 32;  // maille du sol foulé : deux trottoirs d'une même rue y sont voisins
+  int wide = 0, high = 0;
+
+  void build(int n, const float *px, const float *py, int m, const int *A, const int *B, const float *len, const float *weight,
+             const float *fresh, const float *liked, int s0) {
+    std::vector<int> deg(n, 0), at(n + 1, 0);
+    for (int i = 0; i < m; i++) { deg[A[i]]++; deg[B[i]]++; }
+    for (int i = 0; i < n; i++) at[i + 1] = at[i] + deg[i];
+    std::vector<Link> raw(2 * (size_t)m); { std::vector<int> k(at); for (int i = 0; i < m; i++) { raw[k[A[i]]++] = {B[i], i}; raw[k[B[i]]++] = {A[i], i}; } }
+    auto kept = [&](int v) { return v == s0 || deg[v] != 2; };
+    std::vector<int> id(n, -1); std::vector<char> seen(m, 0);
+    auto add = [&](int v) { if (id[v] < 0) { id[v] = X.size(); X.push_back(px[v]); Y.push_back(py[v]); } return id[v]; };
+    for (int v = 0; v < n; v++) if (deg[v] && kept(v)) for (int e = at[v]; e < at[v + 1]; e++) {
+      if (seen[raw[e].street]) continue;
+      Street st = {add(v), -1, 0, 0, 0, 0, {v}, {}}; int u = v; Link l = raw[e];
+      while (true) {
+        int k = l.street; seen[k] = 1;
+        st.len += len[k]; st.cost += len[k] * weight[k]; st.fresh += len[k] * fresh[k]; st.liked += len[k] * liked[k];
+        u = l.to; st.nodes.push_back(u);
+        if (kept(u)) break;
+        l = raw[at[u]].street == k ? raw[at[u] + 1] : raw[at[u]];
+      }
+      st.b = add(u);
+      if (st.a == st.b) continue;
+      float next = STEP / 2, gone = 0;
+      for (size_t i = 0; i + 1 < st.nodes.size(); i++) {
+        int p = st.nodes[i], q = st.nodes[i + 1]; float d = std::hypot(px[p] - px[q], py[p] - py[q]);
+        for (; next <= gone + d; next += STEP) { float f = (next - gone) / d; st.samples.push_back({px[p] + f * (px[q] - px[p]), py[p] + f * (py[q] - py[p])}); }
+        gone += d;
+      }
+      if (st.samples.empty()) st.samples.push_back({(px[st.nodes.front()] + px[st.nodes.back()]) / 2, (py[st.nodes.front()] + py[st.nodes.back()]) / 2});
+      streets.push_back(std::move(st));
+    }
+    start = id[s0];
+    int N = X.size(); off.assign(N + 1, 0); links.resize(2 * streets.size());
+    for (auto &st : streets) { off[st.a + 1]++; off[st.b + 1]++; if (st.len > 1) cheapest = std::min(cheapest, st.cost / st.len); }
+    for (int i = 0; i < N; i++) off[i + 1] += off[i];
+    { std::vector<int> k(off); for (int i = 0; i < (int)streets.size(); i++) { links[k[streets[i].a]++] = {streets[i].b, i}; links[k[streets[i].b]++] = {streets[i].a, i}; } }
+    x0 = *std::min_element(X.begin(), X.end()); y0 = *std::min_element(Y.begin(), Y.end());
+    cols = (*std::max_element(X.begin(), X.end()) - x0) / CELL + 1; rows = (*std::max_element(Y.begin(), Y.end()) - y0) / CELL + 1;
+    cells.assign((size_t)cols * rows, {});
+    wide = cols * CELL / STEP + 2; high = rows * CELL / STEP + 2;
+    for (int i = 0; i < N; i++) if (off[i + 1] - off[i] > 1) cells[(int)((Y[i] - y0) / CELL) * (size_t)cols + (int)((X[i] - x0) / CELL)].push_back(i);
+  }
+
+  int nearest(float x, float y) const {
+    int cx = (x - x0) / CELL, cy = (y - y0) / CELL, best = -1; float d = 1e18f;
+    for (int r = 0; r < 8 && best < 0; r++)
+      for (int j = cy - r - 1; j <= cy + r + 1; j++) for (int i = cx - r - 1; i <= cx + r + 1; i++) {
+        if (i < 0 || j < 0 || i >= cols || j >= rows) continue;
+        for (int v : cells[j * (size_t)cols + i]) { float q = std::hypot(X[v] - x, Y[v] - y); if (q < d) { d = q; best = v; } }
+      }
+    return best;
+  }
+
+  bool leg(int from, int to, Walker &w, std::vector<std::pair<int, bool>> &out) const {
+    if (from == to) return true;
+    std::priority_queue<std::pair<float, int>, std::vector<std::pair<float, int>>, std::greater<std::pair<float, int>>> queue;
+    auto guess = [&](int v) { return cheapest * std::hypot(X[v] - X[to], Y[v] - Y[to]); };
+    w.now++; w.epoch[from] = w.now; w.dist[from] = 0; w.from[from] = -1; queue.push({guess(from), from});
+    while (!queue.empty()) {
+      auto top = queue.top(); queue.pop(); int u = top.second;
+      if (u == to) break;
+      if (top.first > w.dist[u] + guess(u) + 1e-2f * (1 + w.dist[u] * 1e-3f)) continue;
+      for (int e = off[u]; e < off[u + 1]; e++) {
+        const Street &st = streets[links[e].street]; int v = links[e].to;
+        float d = w.dist[u] + st.cost * (w.used[links[e].street] == w.lap ? 6.f : 1.f);
+        if (w.epoch[v] != w.now || d < w.dist[v]) { w.epoch[v] = w.now; w.dist[v] = d; w.from[v] = links[e].street; queue.push({d + guess(v), v}); }
+      }
+    }
+    if (w.epoch[to] != w.now) return false;
+    size_t first = out.size();
+    for (int v = to; v != from;) { const Street &st = streets[w.from[v]]; bool forward = st.b == v; out.push_back({w.from[v], forward}); v = forward ? st.a : st.b; }
+    std::reverse(out.begin() + first, out.end());
+    for (size_t i = first; i < out.size(); i++) w.used[out[i].first] = w.lap;
+    return true;
+  }
+
+  Loop walk(const Plan &p, Walker &w) const {
+    Loop r; w.lap++; int at = start; std::vector<std::pair<int, bool>> path;
+    for (auto &q : p.at) { int v = nearest(q.first, q.second); if (v < 0 || !leg(at, v, w, path)) return r; at = v; }
+    if (!leg(at, start, w, path)) return r;
+    for (auto &s : path) { if (!r.streets.empty() && r.streets.back().first == s.first) r.streets.pop_back(); else r.streets.push_back(s); }  // impasses
+    if (r.streets.size() < 2) return Loop();
+    w.lap++; double liked = 0; int turns = 0; float px = 0, py = 0;
+    for (auto &s : r.streets) {
+      const Street &st = streets[s.first]; liked += st.liked;
+      // déjà passé ici, ou juste à côté, il y a un moment : ni nouveau, ni agréable
+      int again = 0, count = st.samples.size();
+      for (int i = 0; i < count; i++) {
+        auto &q = st.samples[s.second ? i : count - 1 - i]; float along = r.length + st.len * (i + .5f) / count;
+        int cx = std::min(wide - 1, std::max(0, (int)((q.first - x0) / STEP))), cy = std::min(high - 1, std::max(0, (int)((q.second - y0) / STEP)));
+        bool back = false;
+        for (int v = std::max(0, cy - 1); v <= std::min(high - 1, cy + 1) && !back; v++) for (int u = std::max(0, cx - 1); u <= std::min(wide - 1, cx + 1); u++) {
+          size_t c = v * (size_t)wide + u; if (w.trod[c] == w.lap && along - w.when[c] > 200) { back = true; break; }
+        }
+        again += back; size_t c = cy * (size_t)wide + cx; if (w.trod[c] != w.lap) { w.trod[c] = w.lap; w.when[c] = along; }
+      }
+      float share = (float)again / count; r.length += st.len; r.twice += share * st.len; r.fresh += (1 - share) * st.fresh;
+      int a = s.second ? st.a : st.b, b = s.second ? st.b : st.a; float dx = X[b] - X[a], dy = Y[b] - Y[a], d = std::hypot(dx, dy) + 1e-3f;
+      if (px * dx / d + py * dy / d < .5f && (px || py)) turns++;
+      px = dx / d; py = dy / d;
+    }
+    r.score = r.fresh / target - 1.2f * r.twice / r.length - 4 * std::max(0.f, std::fabs(r.length - target) / target - .015f)
+      - .012f * turns / (r.length / 1000) + .15f * liked / r.length;
+    return r;
+  }
+  // même boucle, agrandie ou réduite jusqu'à tomber sur la distance voulue
+  Loop fit(Plan &p, Walker &w) const {
+    Loop best = walk(p, w); Plan now = p; Loop last = best;
+    for (int k = 0; k < 3 && last.length > 0 && std::fabs(last.length - target) > .04f * target; k++) {
+      float f = std::min(1.5f, std::max(.6f, target / last.length));
+      for (auto &q : now.at) { q.first = X[start] + f * (q.first - X[start]); q.second = Y[start] + f * (q.second - Y[start]); }
+      last = walk(now, w);
+      if (last.score > best.score) { best = last; p = now; }
+    }
+    return best;
+  }
+};
+
 bool better(const Route &a, const Route &b) { return a.cost < b.cost; }
 }  // namespace
 
@@ -229,6 +368,82 @@ int gpsart_search(int n, const float *X, const float *Y, int m, const int *A, co
     std::vector<float> px, py; s.place(r.pose, px, py);
     for (int i = 0; i < shape_n; i++) { int k = (size_t)i * (px.size() - 1) / (shape_n - 1); placed[2 * (out * shape_n + i)] = px[k]; placed[2 * (out * shape_n + i) + 1] = py[k]; }
     out++;
+  }
+  state[0] = state[1];
+  return out;
+}
+
+// Boucles passant par le plus de chemins nouveaux (fresh = 1). metrics : longueur, nouveau, repris, note.
+int discovery_search(int n, const float *X, const float *Y, int m, const int *A, const int *B, const float *len, const float *weight,
+                     const float *fresh, const float *liked, int start, float target, int threads, volatile int *state,
+                     int max_routes, int path_cap, float *metrics, int *path_len, int *paths) {
+  Discovery g; g.target = target; g.build(n, X, Y, m, A, B, len, weight, fresh, liked, start);
+  threads = std::max(1, threads);
+  std::vector<Walker> walkers; for (int i = 0; i < threads; i++) walkers.emplace_back(g.X.size(), g.streets.size(), (size_t)g.wide * g.high);
+  std::atomic<int> done(0);
+  auto parallel = [&](int count, auto &&work) {
+    std::atomic<int> next(0); std::vector<std::thread> pool;
+    for (int w = 0; w < threads; w++) pool.emplace_back([&, w] { for (int i; !state[2] && (i = next++) < count;) work(i, walkers[w]); });
+    for (auto &t : pool) t.join();
+  };
+  const int BEARINGS = 24, KEEP = 10, REFINE = 90; const float PI = 3.14159265f;
+  std::vector<Plan> plans;
+  for (int b = 0; b < BEARINGS; b++) for (int c = 2; c <= 5; c++) for (float flat : {1.f, .6f}) {
+    Plan p; p.bearing = 2 * PI * b / BEARINGS; p.radius = target / (2 * PI * 1.35f);
+    for (int i = 1; i <= c; i++) {  // sur une ellipse passant par le départ
+      float t = PI + 2 * PI * i / (c + 1), u = p.radius * (1 + std::cos(t)), v = p.radius * flat * std::sin(t);
+      p.at.push_back({g.X[g.start] + u * std::cos(p.bearing) - v * std::sin(p.bearing), g.Y[g.start] + u * std::sin(p.bearing) + v * std::cos(p.bearing)});
+    }
+    plans.push_back(p);
+  }
+  state[1] = plans.size() + KEEP * REFINE;
+  std::vector<Loop> loops(plans.size());
+  parallel(plans.size(), [&](int i, Walker &w) { loops[i] = g.fit(plans[i], w); state[0] = ++done; });
+
+  auto overlap = [&](const Loop &a, const Loop &b) {
+    std::vector<char> in(g.streets.size(), 0); for (auto &s : b.streets) in[s.first] = 1;
+    float both = 0; for (auto &s : a.streets) if (in[s.first]) both += g.streets[s.first].len;
+    return both / std::max(1.f, a.length);
+  };
+  auto distinct = [&](std::vector<int> order, const std::vector<Loop> &from, int most, float limit) {
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return from[a].score > from[b].score; });
+    std::vector<int> out;
+    for (int i : order) {
+      if ((int)out.size() == most || from[i].score < -1e8f) break;
+      bool fresh_one = true; for (int j : out) if (overlap(from[i], from[j]) > limit) fresh_one = false;
+      if (fresh_one) out.push_back(i);
+    }
+    return out;
+  };
+  auto all = [](size_t count) { std::vector<int> v(count); for (size_t i = 0; i < count; i++) v[i] = i; return v; };
+  std::vector<int> chosen = distinct(all(loops.size()), loops, KEEP, .7f);
+  std::vector<Plan> bp; std::vector<Loop> bl; for (int i : chosen) { bp.push_back(plans[i]); bl.push_back(loops[i]); }
+  parallel(bl.size(), [&](int i, Walker &w) {
+    std::mt19937 gen(i + 1); std::normal_distribution<float> N; std::uniform_real_distribution<float> U; float step = bp[i].radius * .5f;
+    for (int k = 0; k < REFINE && !state[2]; k++) {
+      Plan p = bp[i]; float what = U(gen); size_t j = std::min(p.at.size() - 1, (size_t)(U(gen) * p.at.size()));
+      if (what < .15f && p.at.size() > 2) p.at.erase(p.at.begin() + j);
+      else if (what < .35f && p.at.size() < 8) {
+        auto a = j ? p.at[j - 1] : std::make_pair(g.X[g.start], g.Y[g.start]), b = p.at[j];
+        p.at.insert(p.at.begin() + j, {(a.first + b.first) / 2 + step * N(gen), (a.second + b.second) / 2 + step * N(gen)});
+      } else { p.at[j].first += step * N(gen); p.at[j].second += step * N(gen); }
+      Loop r = g.fit(p, w);
+      if (r.score > bl[i].score) { bl[i] = r; bp[i] = p; }
+      if (k % 30 == 29) step *= .6f;
+      state[0] = ++done;
+    }
+  });
+  if (state[2]) return -1;
+  int out = 0;
+  for (int i : distinct(all(bl.size()), bl, max_routes, .6f)) {
+    std::vector<int> nodes = {start};
+    for (auto &s : bl[i].streets) {
+      const auto &v = g.streets[s.first].nodes;
+      if (s.second) nodes.insert(nodes.end(), v.begin() + 1, v.end()); else nodes.insert(nodes.end(), v.rbegin() + 1, v.rend());
+    }
+    if ((int)nodes.size() > path_cap) continue;
+    float *f = metrics + 4 * out; f[0] = bl[i].length; f[1] = bl[i].fresh; f[2] = bl[i].twice; f[3] = bl[i].score;
+    path_len[out] = nodes.size(); std::copy(nodes.begin(), nodes.end(), paths + (size_t)path_cap * out); out++;
   }
   state[0] = state[1];
   return out;

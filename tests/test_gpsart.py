@@ -4,6 +4,7 @@ import os
 import re
 import threading
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pytest
@@ -270,3 +271,99 @@ def test_page_labels_are_not_defined_twice():
             flat += c if depth == 0 else ""
         keys = re.findall(r"(?:^|,)\s*(\w+):", re.sub(r'"[^"]*"|`[^`]*`', "", flat))
         assert len(keys) > 20 and len(keys) == len(set(keys)), keys
+
+
+def test_discovery_prefers_new_streets(tmp_path, overpass, engine, gpx_dir):
+    # déjà couru : toutes les rues à l'est du départ
+    dlat, dlon = 90 / 111_130, 90 / (111_320 * math.cos(math.radians(LAT)))
+    rows = [write_gpx(gpx_dir / f"r{r}.gpx", [(LAT + r * dlat, LON), (LAT + r * dlat, LON + 22 * dlon)]) for r in range(-22, 23)]
+    cols = [write_gpx(gpx_dir / f"c{c}.gpx", [(LAT - 22 * dlat, LON + c * dlon), (LAT + 22 * dlat, LON + c * dlon)]) for c in range(0, 23)]
+    engine.bulk_ingest(rows + cols)
+    job = gpsart.RouteJob("x")
+    found = gpsart.find_loops(osm.OsmPaths(tmp_path), LAT, LON, 5, engine.visible_points(), None, 2, job, job.state)
+    assert found["kind"] == "discover" and len(found["routes"]) >= 2
+    for r in found["routes"]:
+        path = np.array(r["path"])
+        assert r["path"][0] == r["path"][-1]
+        assert r["km"] == pytest.approx(5, rel=0.1) and meters(path).sum() / 1000 == pytest.approx(r["km"], rel=0.01)
+        assert r["fresh_km"] > 0.75 * r["km"]
+        assert np.median(path[:, 1]) < LON  # à l'ouest
+        assert r["parts"][0][1] == 0 and r["parts"][-1][2] == len(path) - 1
+        assert all(a[2] == b[1] and a[0] != b[0] for a, b in zip(r["parts"], r["parts"][1:]))
+        # pas de demi-tour : aucune rue prise deux fois
+        steps = [frozenset((tuple(a), tuple(b))) for a, b in zip(r["path"], r["path"][1:])]
+        assert len(steps) - len(set(steps)) <= 2
+
+
+def test_api_discovery(main, client, overpass):  # noqa: F811
+    main.settings.set_map_token(TOKEN)
+    job = ask(client, shape=None, discover=True, name="Découverte").json()
+    done = finished(client, job["id"])
+    assert done["status"] == "done" and done["kind"] == "discover"
+    assert done["routes"][0]["fresh_km"] > 3
+    r = client.get(f"/t/{TOKEN}/map/routes/{job['id']}/1.gpx")
+    assert 'filename="decouverte-1.gpx"' in r.headers["content-disposition"]
+
+
+def test_passes(main, client, tmp_path):  # noqa: F811
+    folder = tmp_path / "gpx"
+    east = [(LAT, LON - 0.01), (LAT, LON + 0.01)]  # aucun point près du centre : seul le tronçon y passe
+    files = [write_gpx(folder / "a.gpx", east, time="2024-03-05T08:00:00Z", sport="running"),
+             write_gpx(folder / "b.gpx", east[::-1], time="2026-12-31T08:00:00Z", sport="running"),
+             write_gpx(folder / "c.gpx", [(LAT + 0.01, LON), (LAT - 0.01, LON + 0.0001)], time="2024-06-01T08:00:00Z", sport="cycling"),
+             write_gpx(folder / "d.gpx", [(LAT + 0.001, LON - 0.01), (LAT + 0.001, LON + 0.01)], time="2025-01-01T08:00:00Z", sport="running")]
+    main.engine.bulk_ingest(files)
+    d = client.get("/map/passes", params={"lat": LAT, "lon": LON, "radius": 20}).json()
+    assert d == {"count": 3, "first": "2024-03-05", "last": "2026-12-31", "years": [[2024, 2], [2026, 1]], "sports": {"run": 2, "ride": 1}}
+    assert client.get("/map/passes", params={"lat": LAT + 0.005, "lon": LON + 0.005}).json()["count"] == 0
+    assert client.get("/map/passes", params={"lat": 95, "lon": 0}).status_code == 422
+    # zone masquée : comme si rien n'y était
+    main.engine.zones = [{"hidden": (LAT, LON, 200)}]
+    assert client.get("/map/passes", params={"lat": LAT, "lon": LON}).json()["count"] == 0
+    main.settings.set_map_token(TOKEN)
+    assert client.get("/map/passes", params={"lat": LAT, "lon": LON}).status_code == 403
+
+
+def alpha(content):
+    import io
+
+    from PIL import Image
+    return np.asarray(Image.open(io.BytesIO(content)).convert("RGBA"))[..., 3]
+
+
+def test_forgotten_paths(main, client, tmp_path):  # noqa: F811
+    import mercantile
+    now = datetime.now(timezone.utc)
+    t = mercantile.tile(LON, LAT, 14)
+    b = mercantile.bounds(t)
+    third = (b.north - b.south) / 3
+
+    def track(name, lat, days_ago):
+        when = (now - timedelta(days=days_ago)).strftime("%Y-%m-%dT08:00:00Z") if days_ago is not None else None
+        return write_gpx(tmp_path / "gpx" / name, [(lat, b.west), (lat, b.east)], **({"time": when} if when else {}))
+    old, kept = b.south + third, b.south + 2 * third
+    main.engine.bulk_ingest([track("old.gpx", old, 3 * 366), track("kept.gpx", kept, 3 * 366), track("again.gpx", kept, 100),
+                             track("undated.gpx", b.south + 1.5 * third, None)])
+    assert main.engine.forgotten_years() == client.get("/map.json").json()["forgotten"] == [1, 2, 3]
+
+    def rows(content):  # hauteurs des traits, du haut vers le bas
+        lines = np.flatnonzero(alpha(content)[:, alpha(content).shape[1] // 2])
+        return sorted({round(float(v) / alpha(content).shape[0] * 3) for v in lines})
+    for path, size in (("", 256), ("@2x", 512)):
+        r = client.get(f"/tiles/forgotten-2/14/{t.x}/{t.y}{path}.png")
+        assert r.status_code == 200 and alpha(r.content).shape == (size, size)
+        assert rows(r.content) == [2]  # seule l'ancienne trace jamais reprise
+    assert not alpha(client.get(f"/tiles/forgotten-5/14/{t.x}/{t.y}.png").content).any()
+    assert client.get(f"/tiles/forgotten-4/14/{t.x}/{t.y}.png").status_code == 404
+
+    main.engine.bulk_ingest([track("back.gpx", old, 10)])  # repris : il disparaît
+    assert not alpha(client.get(f"/tiles/forgotten-2/14/{t.x}/{t.y}.png").content).any()
+    main.settings.set_map_token(TOKEN)
+    assert client.get(f"/tiles/forgotten-2/14/{t.x}/{t.y}.png").status_code == 403
+
+
+def test_recent_points_for_discovery(engine, gpx_dir):
+    now = datetime.now(timezone.utc)
+    for name, days in (("a", 800), ("b", 30)):
+        engine.bulk_ingest([write_gpx(gpx_dir / f"{name}.gpx", [(LAT, LON), (LAT, LON + 0.01)], time=(now - timedelta(days=days)).strftime("%Y-%m-%dT08:00:00Z"))])
+    assert len(engine.recent_points(1)) == 2 and len(engine.recent_points(5)) == 4

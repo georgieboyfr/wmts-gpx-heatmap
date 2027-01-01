@@ -10,6 +10,9 @@ Built to run on modest hardware (a home NAS such as Synology, a Raspberry Pi...)
 - **One heatmap per sport** (running, trail, cycling, hiking...) and a **new paths** layer: what you covered this year and never before.
 - **Private when you want it**: an access token in the map address, and hidden zones around home or work.
 - **Map page** (`/map`), ready for phones: no GIS client needed to look at your heatmap, and an animation of the year on demand.
+- **Discovery loops**: pick a start and a distance, get loops through as many streets and paths you have never taken as possible.
+- **Not taken for N years**: the paths you have not been back to for 1, 2, 3 or 5 years (`/tiles/forgotten-2/{z}/{x}/{y}.png`), on the map and for discovery loops.
+- **Tap the map** to see how many times you went there, when first and when last.
 - **Draw a route** (GPS art): a heart, a star or your own drawing, turned into real loops of the distance you want, ready to download as GPX.
 - **Heatmap rendering** by accumulating tracks (each track is drawn as a line, not a point cloud), with a gaussian "glow" blur and a fully customizable color gradient.
 - **Automatic folder watching**: drop a `.gpx` file, it's on the map within seconds. Deleting or replacing a file removes or updates its track too. An activity present twice (Garmin and Strava exports) counts once.
@@ -54,7 +57,7 @@ A ready-to-use image is published for Intel/AMD and ARM machines: **`ghcr.io/geo
 ```yaml
 services:
   wmts-gpx-heatmap:
-    image: ghcr.io/georgieboyfr/wmts-gpx-heatmap:1.5.3
+    image: ghcr.io/georgieboyfr/wmts-gpx-heatmap:1.6.0
     container_name: wmts-gpx-heatmap
     restart: unless-stopped
     user: "1000:1000"                    # owner of the data folders (`id` on the host; often 1026:100 on Synology)
@@ -165,9 +168,9 @@ In the admin's **Layers** tab, *Strava heatmap* takes a tile address: either a f
 
 In the address, the activity `run` covers everything on foot (run, trail run, walk, hike); `sport_Run` is running only. A strava-heatmap-proxy must run with its default `--target`, not the personal heatmap one. Tiles go through this server: the proxy can stay on the local network, needs no `--allow-origins`, and its address is not shown to visitors. If it uses your own Strava session, protect the map with a token when it is reachable from the internet.
 
-### Draw a route (GPS art)
+### Create a route: discovery loops and GPS art
 
-On `/map`, **Draw a route** looks for real routes shaped like a drawing: tap the map to place the start, pick one of the 21 shapes, type up to 4 characters (letters, digits, ♥) or draw your own, set the distance (2 to 25 km), and compare up to five proposals before downloading a GPX.
+On `/map`, **Create a route** has two modes. *Discovery* returns loops through as many streets and paths you have never taken as possible (more than about 30 m away from your tracks). *Drawing* looks for real routes shaped like a drawing: tap the map to place the start, pick one of the 21 shapes, type up to 4 characters (letters, digits, ♥) or draw your own, set the distance (2 to 25 km), and compare up to five proposals before downloading a GPX.
 
 - **Who can use it**: a search keeps the server busy for a while and queries OpenStreetMap, so it is only offered when the map is protected by a token (*Privacy* tab). `ROUTES_PUBLIC=1` opens it on a public map. One search runs at a time.
 - **Streets and paths** come from OpenStreetMap (© contributors, ODbL) through public [Overpass](https://wiki.openstreetmap.org/wiki/Overpass_API) servers, by squares of about 6.5 km kept for six months. These shared servers are often busy: the first search in an area can take a minute or two, or ask you to try again. `OVERPASS_URL` sets other servers (one or more addresses, separated by spaces).

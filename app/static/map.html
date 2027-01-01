@@ -23,13 +23,15 @@
 <div id="actions" class="actions">
   <button type="button" id="animate" class="animate" hidden></button>
   <button type="button" id="route-open" class="animate" hidden></button>
+  <button type="button" id="explore-open" class="animate" hidden></button>
 </div>
 <section id="route" class="route" hidden>
   <div class="route-head"><strong data-t="title"></strong><button type="button" id="route-close">✕</button></div>
   <div id="route-setup">
-    <div id="route-modes" class="ends" role="group"><button type="button" data-mode="discover" data-t="discover"></button><button type="button" data-mode="drawing" data-t="draw"></button></div>
+    <div id="route-modes" class="ends" role="group"><button type="button" data-mode="discover" data-t="discover"></button><button type="button" data-mode="drawing" data-t="draw"></button><button type="button" id="route-mode-saved" data-mode="saved" data-t="savedTab" hidden></button></div>
+    <div id="route-saved" class="saved"></div>
     <p id="route-intro" class="hint" data-t="discoverHint"></p>
-    <div class="route-line"><span class="hint" data-t="startHint"></span><button type="button" id="route-here" data-t="here"></button></div>
+    <div id="route-start-row" class="route-line"><span class="hint" data-t="startHint" id="route-start-hint"></span><button type="button" id="route-here" data-t="here"></button></div>
     <div id="route-shapes" class="shapes"></div>
     <div id="route-text-box" hidden>
       <div class="route-line"><input type="text" id="route-text" maxlength="8" autocapitalize="characters" autocomplete="off" spellcheck="false"><button type="button" id="route-heart">♥</button></div>
@@ -43,7 +45,10 @@
     </div>
     <div id="route-ends" class="ends" hidden><button type="button" data-closed="1" data-t="loop"></button><button type="button" data-closed="0" data-t="oneWay"></button></div>
     <label id="route-since-row" class="route-line"><span data-t="sinceLabel"></span><select id="route-since"></select></label>
-    <label class="route-line"><span data-t="distance"></span><input type="range" id="route-km" step="0.5"><output id="route-km-value"></output></label>
+    <label id="route-km-row" class="route-line"><span data-t="distance"></span><input type="range" id="route-km" step="0.5"><output id="route-km-value"></output></label>
+    <label id="route-climb-row" class="route-line"><span data-t="climb"></span><input type="range" id="route-climb" min="0" step="50" value="0"><output id="route-climb-value"></output></label>
+    <label id="route-terrain-row" class="route-line"><span data-t="terrainLabel"></span><select id="route-terrain"></select></label>
+    <div id="route-via-row" class="route-line"><button type="button" id="route-via"></button><span id="route-via-hint" class="hint"></span></div>
     <label id="route-prefer-row" class="route-line"><span data-t="preferLabel"></span><select id="route-prefer"></select></label>
     <button type="button" id="route-search" class="main" data-t="search"></button>
   </div>
@@ -55,11 +60,32 @@
   <div id="route-results" hidden>
     <div id="route-list" class="choices"></div>
     <p id="route-detail" class="hint"></p>
+    <div id="route-profile" class="profile"></div>
     <p id="route-legend" class="hint legend" hidden><i class="new"></i><span data-t="legendNew"></span><i class="known"></i><span data-t="legendKnown"></span></p>
     <div class="route-line"><button type="button" id="route-back" data-t="back"></button><a id="route-gpx" class="main" download data-t="gpx"></a></div>
+    <div id="route-keep" class="route-line keep" hidden><button type="button" id="route-save"></button><button type="button" id="route-garmin" data-t="garmin"></button><button type="button" id="route-share" data-t="share"></button></div>
+    <div id="route-shared" class="shared" hidden>
+      <img id="route-qr" alt="QR code" width="150" height="150">
+      <div><p class="hint" data-t="shareHint"></p><button type="button" id="route-copy" data-t="copy"></button><button type="button" id="route-unshare" data-t="unshare"></button></div>
+    </div>
+    <p id="route-done" class="hint" role="status"></p>
     <p class="hint" data-t="caution"></p>
   </div>
   <p id="route-note" class="note" role="alert" hidden></p>
+</section>
+<section id="explore" class="route" hidden>
+  <div class="route-head"><strong id="explore-title"></strong><button type="button" id="explore-close">✕</button></div>
+  <div id="explore-modes" class="ends" role="group"><button type="button" data-view="streets"></button><button type="button" data-view="squares"></button><button type="button" data-view="poster"></button></div>
+  <p id="explore-text" class="hint"></p>
+  <div id="explore-result"></div>
+  <div id="explore-poster" hidden>
+    <div class="route-line"><select id="poster-year"></select><label class="poster-dark"><input type="checkbox" id="poster-dark" checked> <span></span></label></div>
+    <img id="poster-image" alt="" hidden>
+  </div>
+  <progress id="explore-progress" max="1" value="0" hidden></progress>
+  <button type="button" id="explore-go" class="main"></button>
+  <a id="poster-file" class="main" download hidden></a>
+  <p id="explore-note" class="note" role="alert" hidden></p>
 </section>
 <div id="player" class="player" role="group" hidden>
   <div class="player-row">
@@ -75,7 +101,9 @@
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="/admin/static/timeline.js"></script>
 <script src="/admin/static/passes.js"></script>
+<script src="/admin/static/profile.js"></script>
 <script src="/admin/static/routes.js"></script>
+<script src="/admin/static/explore.js"></script>
 <script src="/admin/static/map.js"></script>
 </body>
 </html>

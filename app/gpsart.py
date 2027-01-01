@@ -25,7 +25,7 @@ from scipy import ndimage
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
-from . import lettering, novelty, osm, vectiles
+from . import elevation, lettering, novelty, osm, vectiles
 from .heatmap import HeatmapEngine
 from .jobs import JobCancelled
 
@@ -39,6 +39,10 @@ ROTATION = 0.32  # radians : au-delà, un cœur ou un sapin paraît couché
 TEXT_ROTATION = 0.2
 START_REACH_M = 400
 KEEP_JOBS = 5
+TERRAINS = ("any", "trail", "road")
+MAX_VIA = 3
+VIA_REACH_M = 250
+CLIMB = (0, 2500)
 PREFERENCES = ("popular", "unseen", "none")
 M_LAT = 111_130.0
 
@@ -217,9 +221,11 @@ def planarize(seg, level, ends, tolerance):
     return nodes[:count.value].copy(), edges[:n].copy(), source[:n].copy()
 
 
-def search_loops(x, y, edges, length, weight, fresh, liked, start, target_m, threads, state):
+def search_loops(x, y, edges, length, weight, fresh, liked, start, target_m, threads, state, heights=None, climb=0, via=()):
     """Boucles passant par le plus de chemins nouveaux : liste de {length, fresh, path (indices)}."""
-    x, y, length, weight, fresh, liked = (np.ascontiguousarray(v, dtype=np.float32) for v in (x, y, length, weight, fresh, liked))
+    heights = np.zeros(len(x)) if heights is None else heights
+    x, y, length, weight, fresh, liked, heights = (np.ascontiguousarray(v, dtype=np.float32) for v in (x, y, length, weight, fresh, liked, heights))
+    via = np.ascontiguousarray(via, dtype=np.int32)
     a, b = (np.ascontiguousarray(edges[:, k], dtype=np.int32) for k in (0, 1))
     metrics, sizes = np.zeros((MAX_ROUTES, 4), dtype=np.float32), np.zeros(MAX_ROUTES, dtype=np.int32)
     paths = np.zeros((MAX_ROUTES, PATH_CAP), dtype=np.int32)
@@ -229,8 +235,8 @@ def search_loops(x, y, edges, length, weight, fresh, liked, start, target_m, thr
         return v.ctypes.data_as(ctypes.POINTER(cf if v.dtype == np.float32 else ci))
     fn = _library().discovery_search
     fn.restype = ci
-    n = fn(ci(len(x)), ptr(x), ptr(y), ci(len(a)), ptr(a), ptr(b), ptr(length), ptr(weight), ptr(fresh), ptr(liked), ci(int(start)),
-           cf(target_m), ci(threads), ptr(state), ci(MAX_ROUTES), ci(PATH_CAP), ptr(metrics), ptr(sizes), ptr(paths))
+    n = fn(ci(len(x)), ptr(x), ptr(y), ci(len(a)), ptr(a), ptr(b), ptr(length), ptr(weight), ptr(fresh), ptr(liked), ptr(heights), cf(climb), ci(len(via)), ptr(via),
+           ci(int(start)), cf(target_m), ci(threads), ptr(state), ci(MAX_ROUTES), ci(PATH_CAP), ptr(metrics), ptr(sizes), ptr(paths))
     if n < 0:
         raise JobCancelled()
     return [{"length": float(m[0]), "fresh": float(m[1]), "path": paths[k, :sizes[k]].copy()} for k, m in enumerate(metrics[:n])]
@@ -310,7 +316,7 @@ class Network:
         self.m_lon = m_lon = M_LAT * 1.0017 * math.cos(math.radians(lat))
         west, south, east, north = box
         try:
-            nlat, nlon, edges, weight = paths.load(lat + south / M_LAT, lon + west / m_lon, lat + north / M_LAT, lon + east / m_lon, progress)
+            nlat, nlon, edges, weight, kind = paths.load(lat + south / M_LAT, lon + west / m_lon, lat + north / M_LAT, lon + east / m_lon, progress)
         except osm.AreaTooLarge:
             raise RouteError("large")
         except osm.OsmError as e:
@@ -323,32 +329,83 @@ class Network:
         self.x, self.y = (nlon - lon) * m_lon, (nlat - lat) * M_LAT
         near = np.hypot(self.x, self.y)
         main = np.bincount(group[edges[:, 0]]).argmax()
-        near[group != main] = np.inf
+        self.joined = group == main
+        near[~self.joined] = np.inf
         self.start = int(near.argmin())
         if near[self.start] > START_REACH_M:
             raise RouteError("start")
         kept = group[edges[:, 0]] == main
-        self.edges, self.weight = edges[kept], weight[kept]
+        self.edges, self.weight, self.kind = edges[kept], weight[kept], kind[kept]
+        self.nlat, self.nlon = nlat, nlon
         a, b = self.edges.T
         self.length = np.hypot(self.x[a] - self.x[b], self.y[a] - self.y[b])
         self.mid_lat, self.mid_lon = (nlat[a] + nlat[b]) / 2, (nlon[a] + nlon[b]) / 2
+
+    def nearest(self, lat, lon):
+        """Carrefour ou point de chemin le plus proche, parmi ceux qu'on peut rejoindre."""
+        d = np.hypot(self.x - (lon - self.lon) * self.m_lon, self.y - (lat - self.lat) * M_LAT)
+        d[~self.joined] = np.inf
+        at = int(d.argmin())
+        if d[at] > VIA_REACH_M:
+            raise RouteError("via")
+        return at
+
+    def terrain(self, wanted):
+        """(gêne, attrait) de chaque voie selon le sol préféré."""
+        trail = self.kind == osm.TRAIL
+        if wanted == "trail":
+            return np.where(trail, 0.75, 1.3), trail.astype(float)
+        if wanted == "road":
+            return np.where(trail, 1.6, 1.0), (~trail).astype(float)
+        return np.ones(len(trail)), np.zeros(len(trail))
+
+    def describe(self, path, ground):
+        """Ce qui vaut pour tout parcours : tracé, part de chemins, dénivelé et profil."""
+        if not hasattr(self, "_kinds"):
+            self._kinds = {(int(a), int(b)): (k == osm.TRAIL, float(m)) for (a, b), k, m in zip(self.edges, self.kind.tolist(), self.length)}
+        trail = total = 0.0
+        for a, b in zip(path[:-1].tolist(), path[1:].tolist()):
+            soft, m = self._kinds.get((min(a, b), max(a, b)), (False, 0.0))
+            trail, total = trail + soft * m, total + m
+        out = {"path": self.place(self.x[path], self.y[path]), "trail": round(trail / total, 2) if total else 0, "climb": None}
+        if ground is not None:
+            try:
+                out.update(elevation.profile(ground, out["path"]))
+            except elevation.ElevationError as e:
+                log.warning("Altitudes indisponibles : %s", e)
+        return out
 
     def place(self, px, py):
         return [[round(self.lat + float(v) / M_LAT, 6), round(self.lon + float(u) / self.m_lon, 6)] for u, v in zip(px, py)]
 
 
-def find_loops(paths, lat, lon, km, points, relay, threads, progress, state):
+def find_loops(paths, lat, lon, km, points, relay, threads, progress, state, ground=None, climb=0, terrain="any", via=()):
     """Boucles de découverte : le plus possible de chemins jamais pris."""
     reach = min(0.34 * km * 1000 + 300, 6000)
-    net = Network(paths, lat, lon, (-reach, -reach, reach, reach), progress)
+    m_lon = M_LAT * math.cos(math.radians(lat))
+    stops = [((b - lon) * m_lon, (a - lat) * M_LAT) for a, b in via]
+    if any(math.hypot(*s) > km * 500 for s in stops):
+        raise RouteError("far")  # même en ligne droite, l'aller-retour dépasse la distance voulue
+    west, south = (min([-reach, *(s[i] - 400 for s in stops)]) for i in (0, 1))
+    east, north = (max([reach, *(s[i] + 400 for s in stops)]) for i in (0, 1))
+    net = Network(paths, lat, lon, (west, south, east, north), progress)
+    through = [net.nearest(a, b) for a, b in via]
+    heights = None
+    if climb:
+        try:
+            heights = ground.at(net.nlat, net.nlon, progress)
+        except elevation.ElevationError as e:
+            log.warning("Altitudes indisponibles : %s", e)
+            raise RouteError("elevation")
     fresh = 1.0 - already_taken(points, net.mid_lat, net.mid_lon)
     heat = strava_heat(relay, net.mid_lat, net.mid_lon, progress) if relay is not None and relay.enabled else None
-    weight = net.weight * np.where(fresh > 0, 1.0, 2.2)
+    hard, suits = net.terrain(terrain)
+    weight = net.weight * np.where(fresh > 0, 1.0, 2.2) * hard
     if heat is not None:  # entre deux rues nouvelles, celle que les autres coureurs choisissent
         weight = weight * (1.3 - 0.4 * heat)
     progress.phase("loops")
-    loops = search_loops(net.x, net.y, net.edges, net.length, weight, fresh, heat if heat is not None else np.zeros(len(fresh)),
-                         net.start, km * 1000, threads, state)
+    loops = search_loops(net.x, net.y, net.edges, net.length, weight, fresh, 2 * suits + (heat if heat is not None else 0),
+                         net.start, km * 1000, threads, state, heights, climb, through)
     if not loops:
         raise RouteError("nothing")
     new = {(int(a), int(b)): bool(f) for (a, b), f in zip(net.edges, fresh)}
@@ -358,16 +415,18 @@ def find_loops(paths, lat, lon, km, points, relay, threads, progress, state):
         flags = [new[(min(a, b), max(a, b))] for a, b in zip(p[:-1].tolist(), p[1:].tolist())]
         cuts = [0, *(i for i in range(1, len(flags)) if flags[i] != flags[i - 1]), len(flags)]
         routes.append({"km": round(r["length"] / 1000, 2), "fresh_km": round(r["fresh"] / 1000, 2), "back": 0,
-                       "path": net.place(net.x[p], net.y[p]),
+                       **net.describe(p, ground),
                        # portions [nouvelle ?, premier point, dernier point]
                        "parts": [[flags[i], i, j] for i, j in zip(cuts, cuts[1:])]})
     return {"kind": "discover", "closed": True, "routes": routes}
 
 
-def find_routes(paths, lat, lon, km, shape, prefer, points, relay, threads, progress, state, closed=True, retraced=0.0, rotation=ROTATION):
+def find_routes(paths, lat, lon, km, shape, prefer, points, relay, threads, progress, state, closed=True, retraced=0.0, rotation=ROTATION,
+                ground=None, terrain="any"):
     net = Network(paths, lat, lon, _reach(shape, closed, rotation, km * 1000), progress)
     x, y, edges, weight, length, mlat, mlon, start = net.x, net.y, net.edges, net.weight, net.length, net.mid_lat, net.mid_lon, net.start
     liked, applied = np.zeros(len(edges)), "none"
+    weight = weight * net.terrain(terrain)[0]
     if prefer == "popular" and relay.enabled:
         heat = strava_heat(relay, mlat, mlon, progress)
         if heat is not None:
@@ -385,14 +444,16 @@ def find_routes(paths, lat, lon, km, shape, prefer, points, relay, threads, prog
         return round(math.hypot(x[a] - x[b], y[a] - y[b]))
     return {"kind": "drawing", "prefer": applied, "closed": closed, "routes": [{
         "km": round(r["length"] / 1000, 2), "gap": round(r["gap"]), "liked": round(r["liked"], 2), "back": back(r),
-        "path": net.place(x[r["path"]], y[r["path"]]), "outline": net.place(*r["outline"].T)} for r in routes]}
+        **net.describe(r["path"], ground), "outline": net.place(*r["outline"].T)} for r in routes]}
 
 
 def gpx(route, name):
-    points = "".join(f'<trkpt lat="{a:.6f}" lon="{b:.6f}"/>\n' for a, b in route["path"])
+    ele = route.get("ele")
+    points = "".join(f'<trkpt lat="{a:.6f}" lon="{b:.6f}"' + (f"><ele>{ele[i]:.1f}</ele></trkpt>\n" if ele else "/>\n")
+                     for i, (a, b) in enumerate(route["path"]))
     return ('<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="wmts-gpx-heatmap" xmlns="http://www.topografix.com/GPX/1/1">\n'
             '<metadata><copyright author="OpenStreetMap contributors"><license>https://opendatacommons.org/licenses/odbl/1-0/</license>'
-            f"</copyright></metadata>\n<trk><name>{escape(name)}</name><type>running</type><trkseg>\n{points}</trkseg></trk>\n</gpx>\n")
+            f"</copyright></metadata>\n<trk><name>{escape(name)}</name><type>{"trail_running" if route.get("trail", 0) > 0.5 else "running"}</type><trkseg>\n{points}</trkseg></trk>\n</gpx>\n")
 
 
 class RouteJob:

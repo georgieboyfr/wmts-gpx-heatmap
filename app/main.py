@@ -11,12 +11,14 @@ import threading
 import time
 import unicodedata
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import List, Literal
+from typing import List, Literal, Tuple
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
 
 import mercantile
+import segno
 from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
@@ -24,9 +26,10 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import __version__, garmin_account, garmin_sync, gpsart, gradients, heatmap, lettering, osm, privacy, sports, strava, watcher
+from . import __version__, elevation, explore, garmin_account, garmin_course, garmin_sync, gpsart, gradients, heatmap, lettering, osm, privacy, sports, strava, watcher
 from .gpx_utils import is_gpx, normalize_path
 from .jobs import JobCancelled, JobManager, LogBuffer
+from .saved_routes import Full, SavedRoutes
 from .settings import Settings, load_config
 
 logging.basicConfig(level=logging.INFO)
@@ -96,6 +99,8 @@ account = garmin_account.GarminAccount(
 )
 garmin = garmin_sync.GarminSync(WATCH_DIR, DATA_DIR / "garmin_sync.json")
 jobs = JobManager()
+ground = elevation.Elevation(DATA_DIR / "elevation")
+saved_routes = SavedRoutes(DATA_DIR / "routes")
 route_finder = gpsart.RouteFinder(DATA_DIR / "osm", osm.urls_from_env(os.environ.get("OVERPASS_URL")),
                                   threads=max(1, min(4, heatmap._available_cpus() - 1)))
 
@@ -653,6 +658,7 @@ def map_info():
                        {"id": strava.QUIET_LAYER, "zoom": strava_zoom(True)}]
             if strava_relay.enabled else [],
             "routes": {"km": gpsart.KM, "chars": lettering.MAX_CHARS, "shapes": {k: v.round(3).tolist() for k, v in gpsart.SHAPES.items()},
+                       "terrains": gpsart.TERRAINS, "via": gpsart.MAX_VIA, "keep": bool(map_token()), "garmin": bool(map_token()) and account.is_configured(),
                        "prefer": [p for p in gpsart.PREFERENCES if p != "popular" or strava_relay.enabled]} if routes_enabled() else None,
             "layers": [{"id": ident, "key": key, "kind": kind} for ident, _, key, kind in layers()]}
 
@@ -671,6 +677,9 @@ class RouteBody(BaseModel):
     km: float = Field(ge=gpsart.KM[0], le=gpsart.KM[1])
     discover: bool = False  # boucle passant par le plus de chemins nouveaux, sans dessin
     since: Literal[1, 2, 3, 5] | None = None  # découverte : un chemin pas repris depuis tant d'années compte comme nouveau
+    climb: int = Field(default=0, ge=gpsart.CLIMB[0], le=gpsart.CLIMB[1])  # découverte : dénivelé voulu, 0 = peu importe
+    terrain: Literal["any", "trail", "road"] = "any"
+    via: List[Tuple[float, float]] = Field(default=[], max_length=gpsart.MAX_VIA)  # découverte : points où passer
     shape: str | None = None
     text: str | None = Field(default=None, max_length=20)
     drawing: List[List[float]] | None = Field(default=None, max_length=2000)
@@ -683,11 +692,11 @@ class RouteBody(BaseModel):
 def start_route_search(body: RouteBody):
     if not routes_enabled():
         raise HTTPException(404, "Dessin de parcours désactivé")
-    common = dict(lat=body.lat, lon=body.lon, km=body.km, points=engine.visible_points(), relay=strava_relay)
+    common = dict(lat=body.lat, lon=body.lon, km=body.km, points=engine.visible_points(), relay=strava_relay, ground=ground, terrain=body.terrain)
     if body.discover:
         if body.since:
             common["points"] = engine.recent_points(body.since)
-        return _started(route_finder.submit(body.name.strip() or "Découverte", find=gpsart.find_loops, **common))
+        return _started(route_finder.submit(body.name.strip() or "Découverte", find=gpsart.find_loops, climb=body.climb, via=body.via, **common))
     try:
         closed, retraced, rotation = body.closed or bool(body.shape), 0.0, gpsart.ROTATION
         if body.shape:
@@ -730,14 +739,247 @@ def cancel_route_search(job_id: str):
 
 @app.get("/map/routes/{job_id}/{number}.gpx")
 def route_gpx(job_id: str, number: int):
+    job, route = _found_route(job_id, number)
+    return _gpx_file(job.name, route, f"-{number}")
+
+
+def _found_route(job_id, number):
     job = _route_job(job_id)
     routes = (job.result or {}).get("routes", [])
     if not 1 <= number <= len(routes):
         raise HTTPException(404, "Parcours inconnu")
-    route = routes[number - 1]
-    slug = re.sub(r"[^a-z0-9]+", "-", unicodedata.normalize("NFKD", job.name.replace("œ", "oe").replace("Œ", "Oe")).encode("ascii", "ignore").decode().lower()).strip("-") or "gps-art"
-    return Response(gpsart.gpx(route, f"{job.name} {route['km']:.1f} km"), media_type="application/gpx+xml",
-                    headers={"Content-Disposition": f'attachment; filename="{slug}-{number}.gpx"', "Cache-Control": "no-store"})
+    return job, routes[number - 1]
+
+
+def _course_name(name, route):
+    return f"{name} {route['km']:.1f} km"
+
+
+def _gpx_file(name, route, suffix=""):
+    slug = re.sub(r"[^a-z0-9]+", "-", unicodedata.normalize("NFKD", name.replace("œ", "oe").replace("Œ", "Oe")).encode("ascii", "ignore").decode().lower()).strip("-") or "gps-art"
+    return Response(gpsart.gpx(route, _course_name(name, route)), media_type="application/gpx+xml",
+                    headers={"Content-Disposition": f'attachment; filename="{slug}{suffix}.gpx"', "Cache-Control": "no-store"})
+
+
+# --- parcours enregistrés, partagés, envoyés à la montre ---
+
+def _may_keep():
+    """Enregistrer et envoyer à Garmin agissent pour le compte du propriétaire : jamais sur une
+    carte ouverte à tous."""
+    if not map_token():
+        raise HTTPException(404, "Réservé à une carte protégée par un jeton")
+
+
+def _saved(route_id):
+    _may_keep()
+    route = saved_routes.get(route_id)
+    if route is None:
+        raise HTTPException(404, "Parcours inconnu")
+    return route
+
+
+_followed_cache = {}
+
+
+def _run_on(route):
+    """Jour où le parcours a été couru après son enregistrement (ISO), None sinon."""
+    if route.get("run_on"):
+        return route["run_on"]
+    points = engine.visible_points()
+    if _followed_cache.get(route["id"]) is points:
+        return None
+    made = datetime.fromtimestamp(route["created"])
+    days = explore.followed(points, route["path"], made.year * 1000 + made.timetuple().tm_yday, [z["hidden"] for z in engine.zones])
+    day = next((d for d, share in sorted(days.items()) if share >= 0.85), None)
+    _followed_cache[route["id"]] = points
+    if day is None:
+        return None
+    run_on = (datetime(day // 1000, 1, 1) + timedelta(days=day % 1000 - 1)).date().isoformat()
+    saved_routes.update(route["id"], run_on=run_on)
+    return run_on
+
+
+def _shown(route, request, full=True):
+    out = {k: v for k, v in route.items() if k not in ("source", "ele", "share") and (full or k not in ("path", "profile", "parts", "outline"))}
+    return {**out, "run_on": _run_on(route), "share": f"{public_base(request, '')}/r/{route['share']}" if route.get("share") else None}
+
+
+def _no_store(data):
+    return Response(json.dumps(data, ensure_ascii=False), media_type="application/json", headers={"Cache-Control": "no-store"})
+
+
+class SaveBody(BaseModel):
+    job: str
+    number: int
+    name: str = Field(default="", max_length=60)
+
+
+@app.get("/map/saved")
+def list_saved(request: Request):
+    _may_keep()
+    return _no_store([_shown(r, request, full=False) for r in saved_routes.list()])
+
+
+@app.post("/map/saved")
+def save_route(body: SaveBody, request: Request):
+    _may_keep()
+    job, route = _found_route(body.job, body.number)
+    try:
+        saved = saved_routes.add(body.name.strip() or job.name, job.result["kind"], job.result.get("closed", True), route, f"{job.id}/{body.number}")
+    except Full:
+        raise HTTPException(400, "Trop de parcours enregistrés : supprimes-en d'abord.")
+    return _shown(saved, request)
+
+
+@app.get("/map/saved/{route_id}.gpx")
+def saved_gpx(route_id: str):
+    route = _saved(route_id)
+    return _gpx_file(route["name"], route)
+
+
+@app.get("/map/saved/{route_id}")
+def saved_route(route_id: str, request: Request):
+    return _no_store(_shown(_saved(route_id), request))
+
+
+@app.delete("/map/saved/{route_id}")
+def delete_saved(route_id: str):
+    _saved(route_id)
+    return {"removed": saved_routes.remove(route_id)}
+
+
+@app.post("/map/saved/{route_id}/share")
+def share_route(route_id: str, request: Request):
+    route = _saved(route_id)
+    return _shown(route if route.get("share") else saved_routes.update(route_id, share=secrets.token_urlsafe(12)), request, full=False)
+
+
+@app.delete("/map/saved/{route_id}/share")
+def unshare_route(route_id: str, request: Request):
+    _saved(route_id)
+    return _shown(saved_routes.update(route_id, share=None), request, full=False)
+
+
+@app.get("/map/saved/{route_id}/qr.svg")
+def share_code(route_id: str, request: Request):
+    link = _shown(_saved(route_id), request, full=False)["share"]
+    if not link:
+        raise HTTPException(404, "Parcours non partagé")
+    out = io.BytesIO()
+    segno.make(link, error="m").save(out, kind="svg", scale=6, border=3, light="#ffffff")
+    return Response(out.getvalue(), media_type="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+
+_garmin_sending = threading.Lock()
+
+
+@app.post("/map/saved/{route_id}/garmin")
+def send_to_garmin(route_id: str, request: Request):
+    """Enregistre le parcours dans Garmin Connect et le pousse vers la montre."""
+    route = _saved(route_id)
+    if not account.is_configured():
+        raise HTTPException(409, "Compte Garmin non connecté : connecte-le depuis l'admin.")
+    with _garmin_sending:  # deux appuis de suite n'en font pas deux exemplaires
+        route = saved_routes.get(route_id) or route
+        if route.get("garmin"):
+            return {"garmin": route["garmin"], "already": True}
+        name = _course_name(route["name"], route)
+        try:
+            sent = garmin_course.send(account.client(), gpsart.gpx(route, name), name, "trail_running" if route.get("trail", 0) > 0.5 else "running")
+        except Exception as e:
+            log.warning("Envoi du parcours à Garmin : %s", e)
+            if garmin_account._is_auth_error(e):
+                account.record_error(e)
+                raise HTTPException(409, "Session Garmin expirée : reconnecte le compte depuis l'admin.")
+            raise HTTPException(502, "Garmin a refusé le parcours ou ne répond pas. Réessaie, ou télécharge le GPX.")
+        saved_routes.update(route_id, garmin=sent)
+        return {"garmin": sent, "already": False}
+
+
+@app.get("/r/{share_id}", include_in_schema=False)
+def shared_page(share_id: str):
+    _shared(share_id)
+    return FileResponse(STATIC_DIR / "share.html", headers={"Cache-Control": "no-cache", "Referrer-Policy": "strict-origin-when-cross-origin", "X-Robots-Tag": "noindex"})
+
+
+def _shared(share_id):
+    route = saved_routes.shared(share_id)
+    if route is None:
+        raise HTTPException(404, "Ce parcours n'est pas ou plus partagé.")
+    return route
+
+
+@app.get("/r/{share_id}/route.json")
+def shared_route(share_id: str):
+    route = _shared(share_id)
+    return _no_store({k: route[k] for k in ("name", "km", "climb", "trail", "path", "profile", "closed") if k in route})
+
+
+@app.get("/r/{share_id}/route.gpx")
+def shared_gpx(share_id: str):
+    route = _shared(share_id)
+    return _gpx_file(route["name"], route)
+
+
+# --- exploration ---
+
+class CoverageBody(BaseModel):
+    lat: float = Field(ge=-75, le=75)
+    lon: float = Field(ge=-180, le=180)
+
+
+@app.post("/map/coverage")
+def start_coverage(body: CoverageBody):
+    """Part des rues de la commune d'un point déjà prises (suivi et résultat : /map/routes/<id>)."""
+    if not routes_enabled():
+        raise HTTPException(404, "Exploration désactivée")
+    return _started(route_finder.submit("coverage", find=explore.find_coverage, lat=body.lat, lon=body.lon, points=engine.visible_points()))
+
+
+_squares = (None, None)
+
+
+@app.get("/map/squares.json")
+def map_squares():
+    global _squares
+    points = engine.visible_points()
+    known, found = _squares
+    if known is not points:
+        found = explore.squares(points)
+        _squares = (points, found)
+    return _no_store(found)
+
+
+@app.get("/map/track/{seg_id:int}.json")
+def map_track(seg_id: int):
+    lines = engine.track(seg_id)
+    if lines is None:
+        raise HTTPException(404, "Activité inconnue")
+    return _no_store({"lines": lines})
+
+
+_poster_slot = threading.Semaphore(1)
+
+
+@app.get("/map/poster/{year:int}.png")
+def map_poster(year: int, south: float = Query(ge=-85, le=85), west: float = Query(ge=-180, le=180), north: float = Query(ge=-85, le=85),
+               east: float = Query(ge=-180, le=180), width: int = Query(default=2480, ge=300, le=3508), dark: bool = True,
+               title: str = Query(default="", max_length=40), lang: Literal["fr", "en"] = "fr"):
+    """Affiche d'une année au format A4 (2480 x 3508 = 300 points par pouce)."""
+    if year not in engine.pts.years():
+        raise HTTPException(404, "Aucune activité cette année-là")
+    if north - south < 1e-4 or east - west < 1e-4:
+        raise HTTPException(400, "Cadre vide")
+    count, meters = engine.year_totals(year)
+    km = f"{meters / 1000:,.0f}".replace(",", " " if lang == "fr" else ",")
+    word = ("sorties" if count > 1 else "sortie") if lang == "fr" else ("activities" if count != 1 else "activity")
+    lines = [f"{count} {word}", f"{km} km"]
+    with _poster_slot:
+        sheet = explore.poster(engine._layer_points(engine.visible_points(), year), engine.layer_params(year).lut, (south, west, north, east),
+                               (width, round(width * 3508 / 2480)), title.strip() or str(year), lines, dark)
+    out = io.BytesIO()
+    sheet.save(out, "PNG", dpi=(300, 300))
+    return Response(out.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store", "Content-Disposition": f'inline; filename="heatmap-{year}.png"'})
 
 
 @app.get("/health")

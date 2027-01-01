@@ -1,6 +1,8 @@
+import io
 import os
 import time
 
+import numpy as np
 import pytest
 
 GRADIENT = [[0.0, [0, 0, 0, 0]], [1.0, [255, 255, 255, 255]]]
@@ -72,3 +74,22 @@ def engine(config):
     e = HeatmapEngine(config)
     yield e
     e.close()
+
+
+def slope_tile(url):
+    """Relief de test : 200 m, puis 40 m de plus par kilomètre vers le nord (environ)."""
+    y = int(url.rsplit("/", 1)[1].split(".")[0])
+    rows = 200 + ((2942 - y) * 256 - np.arange(256)) * 0.54 + 1000
+    from PIL import Image
+    v = np.repeat((rows + 32768)[:, None], 256, axis=1)
+    rgb = np.stack([v // 256, v % 256, (v % 1) * 256], axis=2).astype(np.uint8)
+    out = io.BytesIO()
+    Image.fromarray(rgb).save(out, "PNG")
+    return out.getvalue()
+
+
+@pytest.fixture(autouse=True)
+def terrain(monkeypatch):
+    """Aucun test ne télécharge d'altitudes."""
+    from app.elevation import Elevation
+    monkeypatch.setattr(Elevation, "_get", staticmethod(slope_tile))

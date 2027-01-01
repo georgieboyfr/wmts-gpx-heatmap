@@ -25,6 +25,7 @@ WORLD = 2 * math.pi * novelty.R
 NEAR_M = 20.0  # une rue est prise si une trace passe à moins de tant de mètres…
 SHARE = 0.75  # … sur au moins cette part du tronçon
 SAMPLE_M = 15.0
+HEADINGS, TURN = 12, 2  # directions de 15° ; une trace longe une rue à 2 crans près (30 à 45°)
 TOWN_URL = "https://geo.api.gouv.fr/communes"
 MAX_MISSING = 30_000
 
@@ -95,8 +96,14 @@ def _inside(contour, lat, lon, box):
     return out
 
 
-def _first_years(points, lat, lon, box):
-    """Année du premier passage près de chaque point (0 : jamais ; non datée : la plus ancienne)."""
+def _heading(dx, dy):
+    """Direction d'un trait, sans le sens, en crans de 180° / HEADINGS."""
+    return np.round(np.arctan2(dy, dx) / math.pi * HEADINGS).astype(int) % HEADINGS
+
+
+def _first_years(points, lat, lon, heading, box):
+    """Année du premier passage le long de la rue en chaque point (0 : jamais ; non datée : la
+    plus ancienne). Une trace qui ne fait que croiser la rue ne compte pas."""
     south, west, north, east = box
     margin = 0.002
     index = HeatmapEngine._select(points, np.arange(len(points)), west - margin, south - margin, east + margin, north + margin)
@@ -113,14 +120,21 @@ def _first_years(points, lat, lon, box):
     px, py = novelty._mercator(lat * 1e6, lon * 1e6)
     reach = NEAR_M / math.cos(math.radians((south + north) / 2))
     when = of[s]
+    # direction sur une vingtaine de mètres, sans passer d'une trace à l'autre
+    before, after = np.arange(len(s)) - 1, np.arange(len(s)) + 1
+    before = np.where((before >= 0) & (s[before] == s), before, before + 1)
+    after = np.where((after < len(s)) & (s[np.minimum(after, len(s) - 1)] == s), after, after - 1)
+    toward = _heading(x[after] - x[before], y[after] - y[before])
     for y_ in np.unique(when):
-        todo = np.flatnonzero(first == 0)
-        if not len(todo):
-            break
         here = when == y_
-        spots = np.unique(np.c_[np.round(x[here] / 6), np.round(y[here] / 6)], axis=0) * 6
-        d, _ = cKDTree(spots).query(np.c_[px[todo], py[todo]], distance_upper_bound=reach)
-        first[todo[np.isfinite(d)]] = y_
+        spots = np.unique(np.c_[np.round(x[here] / 6), np.round(y[here] / 6), toward[here]], axis=0)
+        for h in range(HEADINGS):
+            turn = np.abs(heading - h)
+            todo = np.flatnonzero((first == 0) & (np.minimum(turn, HEADINGS - turn) <= TURN))
+            along = spots[spots[:, 2] == h, :2] * 6
+            if len(todo) and len(along):
+                d, _ = cKDTree(along).query(np.c_[px[todo], py[todo]], distance_upper_bound=reach)
+                first[todo[np.isfinite(d)]] = y_
     return first
 
 
@@ -151,7 +165,8 @@ def find_coverage(paths, lat, lon, points, threads, progress, state):
     count = np.maximum(np.ceil(length / SAMPLE_M).astype(int), 1)
     edge = np.repeat(np.arange(len(a)), count)
     t = (np.arange(len(edge)) - np.repeat(np.cumsum(count) - count, count) + .5) / count[edge]
-    first = _first_years(points, nlat[a][edge] + t * (nlat[b] - nlat[a])[edge], nlon[a][edge] + t * (nlon[b] - nlon[a])[edge], box)
+    heading = _heading((nlon[b] - nlon[a]) * m_lon, (nlat[b] - nlat[a]) * M_LAT)[edge]
+    first = _first_years(points, nlat[a][edge] + t * (nlat[b] - nlat[a])[edge], nlon[a][edge] + t * (nlon[b] - nlon[a])[edge], heading, box)
     progress.check_cancel()
     years = np.unique(first[first > 0]).tolist()
     done = np.zeros(len(a), dtype=np.int32)  # année où le tronçon a été pris

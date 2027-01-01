@@ -248,3 +248,26 @@ def test_private_places_stay_out(main, client):  # noqa: F811
     lines = client.get(f"/map/track/{seg}.json").json()["lines"]
     assert len(lines) == 2
     assert all(math.hypot((a - LAT) * 111_130, (b - LON) * 78_400) > 290 for part in lines for a, b in part)
+
+
+def test_short_block_between_two_taken_streets_is_not_taken():
+    """Une ruelle de 40 m entre deux rues courues : ses bouts sont près des traces, mais croisés."""
+    up = 40 / 111_130
+    runs = points_of([(LAT, LON - 0.005), (LAT, LON + 0.005)], [(LAT + up, LON - 0.005), (LAT + up, LON + 0.005)])
+    lat = LAT + up * np.array([0.1, 0.3, 0.7, 0.9])
+    box = (LAT - 0.01, LON - 0.01, LAT + 0.01, LON + 0.01)
+    across = explore._first_years(runs, lat, np.full(4, LON), explore._heading(np.zeros(4), np.ones(4)), box)
+    along = explore._first_years(runs, lat, np.full(4, LON), explore._heading(np.ones(4), np.full(4, 0.2)), box)
+    backwards = explore._first_years(runs, lat, np.full(4, LON), explore._heading(-np.ones(4), np.zeros(4)), box)
+    assert not across.any() and along.all() and backwards.all()
+
+
+def test_cemetery_paths_are_not_to_discover():
+    from app import osm
+
+    from .streets import line, tile
+    ring = [(1000, 1000), (3000, 1000), (3000, 3000), (1000, 3000)]
+    ways = tile(line([(1200, 2000), (2800, 2000)], **{"class": "track"}), line([(100, 500), (900, 500)], **{"class": "track"}))
+    for kind, expected in (("cemetery", [osm.MINOR, osm.TRAIL]), ("residential", [osm.TRAIL, osm.TRAIL])):
+        for content in (tile(line(ring, polygon=True, **{"class": kind}), layer="landuse") + ways, ways + tile(line(ring, polygon=True, **{"class": kind}), layer="landuse")):
+            assert vectiles.parse(content, 0, 0)[4].tolist() == expected

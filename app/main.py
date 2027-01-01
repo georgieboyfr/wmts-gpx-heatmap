@@ -544,14 +544,14 @@ def _strava_tile(z, x, y, least=None):
     try:
         tile = strava_relay.tile(z, x, y)
         if tile and unseen:
-            def known(scale):
-                return engine.near_tracks(z, x, y, scale, strava.UNSEEN_RADIUS_M)
+            def known(scale, directions=False):
+                return engine.near_tracks(z, x, y, scale, strava.UNSEEN_RADIUS_M, directions)
             up = z - strava.REF_ZOOM
             try:
                 overview = strava_relay.tile(strava.REF_ZOOM, x >> up, y >> up) if up > 0 else None
             except strava.StravaError:
                 overview = None  # à défaut, on juge sur la tuile seule
-            tile = (strava.unseen_detail(tile[0], known, overview[0], x % 2 ** up, y % 2 ** up, 2 ** up, least) if overview
+            tile = (strava.unseen_detail(tile[0], lambda scale: known(scale, True), overview[0], x % 2 ** up, y % 2 ** up, 2 ** up, least) if overview
                     else strava.unseen(tile[0], known, least)), "image/png"
     except strava.StravaError:
         return Response("Heatmap Strava injoignable", status_code=502, headers={"Cache-Control": "no-store"})

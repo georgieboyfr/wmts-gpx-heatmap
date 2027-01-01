@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.1 — 2027-01-01
+
+### Fixes
+- **Never been there + quiet streets** shows many more streets: faint ones are now looked for in the detailed Strava tiles, where they are clear, instead of the overview where they fade away.
+- **Never been there**, with or without quiet streets: when zoomed in, a street that crosses one of your tracks is no longer cut 35 m on each side. Only streets running along a track count as known at that distance; short blocks between two streets you know no longer disappear.
+
 ## 1.7.0 — 2027-01-01
 
 ### Features

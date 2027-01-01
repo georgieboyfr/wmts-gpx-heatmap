@@ -60,7 +60,7 @@ A ready-to-use image is published for Intel/AMD and ARM machines: **`ghcr.io/geo
 ```yaml
 services:
   wmts-gpx-heatmap:
-    image: ghcr.io/georgieboyfr/wmts-gpx-heatmap:1.7.0
+    image: ghcr.io/georgieboyfr/wmts-gpx-heatmap:1.7.1
     container_name: wmts-gpx-heatmap
     restart: unless-stopped
     user: "1000:1000"                    # owner of the data folders (`id` on the host; often 1026:100 on Synology)
@@ -165,9 +165,9 @@ The token appears in the address, hence in the access logs of the container and 
 In the admin's **Layers** tab, *Strava heatmap* takes a tile address: either a full one with `{z}`, `{x}` and `{y}`, or just the address of a [strava-heatmap-proxy](https://github.com/patrickziegler/strava-heatmap-proxy) running with your Strava cookies (e.g. `http://192.168.1.50:9192`). The `STRAVA_URL` environment variable sets a default. `/map` then offers two overlays, under your own tracks:
 
 - **All of Strava** (`/tiles/strava/{z}/{x}/{y}.png`, zoom 3 to 15).
-- **Never been there** (`/tiles/strava-unseen/{z}/{x}/{y}.png`): paths regularly taken on Strava, more than 35 m away from all your tracks. Computed on request, so it follows your imports. Popularity is read from the brightness of the colors: use a palette going from dark to bright (`hot`, `red`...).
+- **Never been there** (`/tiles/strava-unseen/{z}/{x}/{y}.png`): paths regularly taken on Strava, away from your tracks (within 14 m, or within 35 m when they run alongside). Computed on request, so it follows your imports. Popularity is read from the brightness of the colors: use a palette going from dark to bright (`hot`, `red`...).
 
-- **Never been there + quiet streets** (`/tiles/strava-unseen-all/{z}/{x}/{y}.png`): the same, including little-used streets.
+- **Never been there + quiet streets** (`/tiles/strava-unseen-all/{z}/{x}/{y}.png`): the same, including little-used streets. Isolated passages stay out.
 
 In the address, the activity `run` covers everything on foot (run, trail run, walk, hike); `sport_Run` is running only. A strava-heatmap-proxy must run with its default `--target`, not the personal heatmap one. Tiles go through this server: the proxy can stay on the local network, needs no `--allow-origins`, and its address is not shown to visitors. If it uses your own Strava session, protect the map with a token when it is reachable from the internet.
 

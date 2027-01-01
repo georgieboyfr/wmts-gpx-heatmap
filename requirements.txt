@@ -9,3 +9,4 @@ pyyaml==6.0.*
 watchdog==5.0.*
 garminconnect==0.3.20
 curl_cffi==0.17.*
+segno==1.6.*

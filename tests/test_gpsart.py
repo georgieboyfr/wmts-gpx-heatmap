@@ -77,10 +77,10 @@ def test_penalties():
 def test_paths_are_merged_cached_and_survive_an_outage(tmp_path, overpass):
     paths = osm.OsmPaths(tmp_path, ("http://one", "http://two"))
     box = (LAT - 0.01, LON - 0.01, LAT + 0.01, LON + 0.01)
-    lat, lon, edges, weight = paths.load(*box, NULL_PROGRESS)
+    lat, lon, edges, weight, kind = paths.load(*box, NULL_PROGRESS)
     cells = len(osm.OsmPaths.cells(*box))
     assert len(overpass.queries) == cells >= 2
-    assert len(edges) == len(np.unique(edges, axis=0)) == len(weight) > 500  # pas de doublon entre carrés
+    assert len(edges) == len(np.unique(edges, axis=0)) == len(weight) == len(kind) > 500  # pas de doublon entre carrés
     paths.load(*box, NULL_PROGRESS)
     assert len(overpass.queries) == cells  # tout vient du disque
 
@@ -322,6 +322,12 @@ def test_passes(main, client, tmp_path):  # noqa: F811
              write_gpx(folder / "d.gpx", [(LAT + 0.001, LON - 0.01), (LAT + 0.001, LON + 0.01)], time="2025-01-01T08:00:00Z", sport="running")]
     main.engine.bulk_ingest(files)
     d = client.get("/map/passes", params={"lat": LAT, "lon": LON, "radius": 20}).json()
+    items = d.pop("items")
+    assert [(i["date"], i["sport"]) for i in items] == [("2026-12-31", "run"), ("2024-06-01", "ride"), ("2024-03-05", "run")]
+    assert items[0]["km"] == pytest.approx(1.6, abs=0.1)
+    line = client.get(f"/map/track/{items[1]['id']}.json").json()["lines"]
+    assert np.allclose(line, [[[LAT + 0.01, LON], [LAT - 0.01, LON + 0.0001]]])
+    assert client.get("/map/track/9999.json").status_code == 404
     assert d == {"count": 3, "first": "2024-03-05", "last": "2026-12-31", "years": [[2024, 2], [2026, 1]], "sports": {"run": 2, "ride": 1}}
     assert client.get("/map/passes", params={"lat": LAT + 0.005, "lon": LON + 0.005}).json()["count"] == 0
     assert client.get("/map/passes", params={"lat": 95, "lon": 0}).status_code == 422

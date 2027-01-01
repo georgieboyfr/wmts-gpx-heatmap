@@ -12,7 +12,10 @@ Built to run on modest hardware (a home NAS such as Synology, a Raspberry Pi...)
 - **Map page** (`/map`), ready for phones: no GIS client needed to look at your heatmap, and an animation of the year on demand.
 - **Discovery loops**: pick a start and a distance, get loops through as many streets and paths you have never taken as possible.
 - **Not taken for N years**: the paths you have not been back to for 1, 2, 3 or 5 years (`/tiles/forgotten-2/{z}/{x}/{y}.png`), on the map and for discovery loops.
-- **Tap the map** to see how many times you went there, when first and when last.
+- **Tap the map** to see how many times you went there, when first and when last, then the list of those activities and their tracks.
+- **Climb, trails and points to go through**: choose how much you want to climb, mostly trails or paved, and up to 3 points the loop must go through. Each route shows its elevation profile.
+- **Saved routes**: keep the ones you like, see which ones you have run, share one with a link or QR code, or send it to your Garmin watch.
+- **Explore**: share of the streets of a town you have taken (France), squares visited, and a printable poster of a year.
 - **Draw a route** (GPS art): a heart, a star or your own drawing, turned into real loops of the distance you want, ready to download as GPX.
 - **Heatmap rendering** by accumulating tracks (each track is drawn as a line, not a point cloud), with a gaussian "glow" blur and a fully customizable color gradient.
 - **Automatic folder watching**: drop a `.gpx` file, it's on the map within seconds. Deleting or replacing a file removes or updates its track too. An activity present twice (Garmin and Strava exports) counts once.
@@ -57,7 +60,7 @@ A ready-to-use image is published for Intel/AMD and ARM machines: **`ghcr.io/geo
 ```yaml
 services:
   wmts-gpx-heatmap:
-    image: ghcr.io/georgieboyfr/wmts-gpx-heatmap:1.6.1
+    image: ghcr.io/georgieboyfr/wmts-gpx-heatmap:1.7.0
     container_name: wmts-gpx-heatmap
     restart: unless-stopped
     user: "1000:1000"                    # owner of the data folders (`id` on the host; often 1026:100 on Synology)
@@ -176,7 +179,18 @@ On `/map`, **Create a route** has two modes. *Discovery* returns loops through a
 - **Streets and paths** come from OpenStreetMap (© contributors, ODbL) through the vector tiles of [OpenFreeMap](https://openfreemap.org) (© [OpenMapTiles](https://www.openmaptiles.org/)). Only the area of the search is downloaded, usually within seconds, then kept for six months. To use an [Overpass](https://wiki.openstreetmap.org/wiki/Overpass_API) server of your own instead, set `OVERPASS_URL` (one or more addresses, separated by spaces); public ones are often overloaded.
 - **Loop or one way**: text and freehand drawings can end away from the start. As a loop, a word is underlined on the way back. Allow about 3 km per character for the text to read well.
 - **Preference**: streets popular on Strava (if its heatmap is set up), or those you have never taken.
-- **Limits**: it works best in towns, where streets are dense. Elevation is not taken into account, and some passages may be closed: check the route before you go.
+- **Climb** (discovery): the total climb you want, estimated from [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) (about 30 m resolution; only the area searched is downloaded, then kept). Expect differences with your watch, especially on steep paths.
+- **Ground**: trails are unpaved ways according to OpenStreetMap. It is a preference, not a guarantee.
+- **Saved routes** are stored in the `routes` folder next to the database. A route is marked as run when an activity follows at least 85% of it. Saving, sharing and sending to Garmin need the map to be protected by a token.
+- **Sharing** creates a separate address (`/r/...`) that shows that route only, start included, without giving access to the map. It can be revoked at any time.
+- **Garmin**: with the account connected in the admin, a route is saved as a private course in Garmin Connect, then pushed to the last watch used. This relies on unofficial Garmin Connect endpoints. **Anyone with the map address (token included) can send a course to your account.**
+- **Limits**: drawings work best in towns, where streets are dense. Some passages may be closed: check the route before you go.
+
+### Explore
+
+- **Streets**: for the town at the center of the map, the share of streets and trails already taken, year by year, and those left. Sidewalks, cycle tracks and service ways are not counted. A section counts when a track runs within about 20 m of three quarters of it. Town limits come from the French [API Géo](https://geo.api.gouv.fr), so this works in France only.
+- **Squares**: zoom 14 map squares (about 1.7 km) you went through, the largest full square and the largest cluster.
+- **Poster**: a year of tracks in A4 at 300 dpi (PNG), as wide as the map on screen. Hidden zones stay hidden.
 
 ### Connecting from your client
 

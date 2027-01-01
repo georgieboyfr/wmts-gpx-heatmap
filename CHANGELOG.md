@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.7.0 — 2027-01-01
+
+### Features
+- **Climb**: discovery loops aim for the climb you choose, and every route shows its climb and elevation profile. Elevations are written in the GPX.
+- **Trails or paved**: a preference for both discovery loops and drawings, with the share of trails of each route.
+- **Points to go through**: up to 3 points a discovery loop must visit.
+- **Saved routes**: keep a route, find it again, and see when you have run it.
+- **Send to Garmin**: a route is saved in Garmin Connect and pushed to your watch, with the account already connected in the admin.
+- **Share a route** with a link or a QR code, without giving access to your map.
+- **Explore**: share of the streets of a town already taken, with its progress over the years and the streets left (France); squares visited; A4 poster of a year.
+- **Tap the map**, then *See the activities*, to list those that went there and show their tracks.
+
+### Fixes
+- *Create a route* could stay on a full progress bar when an answer got lost on a phone (screen off, change of network): the page now asks again.
+
+### Upgrading
+- Nothing to change. Streets already downloaded are fetched again once, as they now include the kind of path.
+
 ## 1.6.1 — 2027-01-01
 
 ### Fixes

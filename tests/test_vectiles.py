@@ -17,7 +17,7 @@ BOX = (LAT - 0.008, LON - 0.008, LAT + 0.008, LON + 0.008)
 
 
 def network(*lines):
-    seg, level, ends, weight = vectiles.parse(tile(*lines), 0, 0)
+    seg, level, ends, weight, _ = vectiles.parse(tile(*lines), 0, 0)
     return (*gpsart.planarize(seg, level, ends, vectiles.TOUCH), weight)
 
 
@@ -52,13 +52,16 @@ def test_only_walkable_ways_are_kept():
                           ({"class": "service", "service": "parking_aisle"}, 1.375), ({"class": "path", "subclass": "cycleway"}, 1)):
         assert vectiles.parse(tile(line(at, **props)), 0, 0)[3] == pytest.approx([weight]), props
     assert len(vectiles.parse(tile(line(at, **{"class": "minor"}), layer="water"), 0, 0)[0]) == 0
+    for props, kind in (({"class": "minor"}, osm.STREET), ({"class": "track"}, osm.TRAIL), ({"class": "track", "surface": "paved"}, osm.MINOR),
+                        ({"class": "path", "subclass": "path"}, osm.TRAIL), ({"class": "path", "subclass": "footway"}, osm.MINOR), ({"class": "service"}, osm.MINOR)):
+        assert vectiles.parse(tile(line(at, **props)), 0, 0)[4].tolist() == [kind], props
     square = line([(0, 0), (100, 0), (100, 100), (0, 100)], polygon=True, **{"class": "path", "subclass": "pedestrian"})
     assert len(vectiles.parse(tile(square), 0, 0)[0]) == 4  # on fait le tour d'une place
     assert len(vectiles.parse(b"", 0, 0)[0]) == 0
 
 
 def test_tiles_are_cut_at_their_edge():
-    seg, _, ends, _ = vectiles.parse(tile(line([(4000, 50), (4160, 50)], **{"class": "minor"}), line([(4100, 0), (4100, 90)], **{"class": "minor"})), 3, 5)
+    seg, _, ends, *_ = vectiles.parse(tile(line([(4000, 50), (4160, 50)], **{"class": "minor"}), line([(4100, 0), (4100, 90)], **{"class": "minor"})), 3, 5)
     assert seg.tolist() == [[3 * T + 4000, 5 * T + 50, 4 * T, 5 * T + 50]] and ends.tolist() == [3]
 
 
@@ -67,7 +70,7 @@ def test_area_is_joined_cached_and_survives_an_outage(tmp_path, monkeypatch):
     monkeypatch.setattr(vectiles.VectorPaths, "_get", staticmethod(tiles))
     paths = vectiles.VectorPaths(tmp_path, gpsart.planarize)
     job = gpsart.RouteJob("x")
-    lat, lon, edges, weight = paths.load(*BOX, job)
+    lat, lon, edges, weight, _ = paths.load(*BOX, job)
     count = len(tiles.urls) - 1
     assert count >= 2 and job.done == job.total == count
     inner = (np.abs(lat - LAT) < 0.007) & (np.abs(lon - LON) < 0.007)

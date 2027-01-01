@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .osm import USER_AGENT, AreaTooLarge, OsmError, penalty
+from .osm import USER_AGENT, AreaTooLarge, OsmError, nature, penalty
 
 log = logging.getLogger("osm")
 
@@ -39,7 +39,7 @@ LIMIT_S = 120  # au-delà, mieux vaut dire que le service ne répond pas
 SOURCE_AGE_S = 12 * 3600  # l'adresse des tuiles change à chaque mise à jour des données
 MAX_AGE_S = 180 * 86400
 KEEP_TILES = 1500
-FORMAT = 1
+FORMAT = 2
 TOUCH = 2.5  # unités de tuile (~1 m) : tolérance pour reconnaître un carrefour
 LEVELS = {"bridge": 1, "tunnel": 2}
 KINDS = {"minor": "residential", "pier": "footway"}
@@ -130,7 +130,7 @@ def _tags(p):
     if kind == "path":
         kind = p.get("subclass") or "path"
     tags = {"highway": KINDS.get(kind, kind)}
-    for name in ("foot", "access", "service"):
+    for name in ("foot", "access", "service", "surface"):
         if p.get(name):
             tags[name] = p[name]
     return tags
@@ -147,9 +147,9 @@ def _plain(content):
 
 
 def parse(content, tx, ty):
-    """Traits praticables d'une tuile, coupés à son bord : (segments, niveau, bouts, gêne)."""
+    """Traits praticables d'une tuile, coupés à son bord : (segments, niveau, bouts, gêne, nature)."""
     content = _plain(content)
-    parts, levels, ends, weights = [], [], [], []
+    parts, levels, ends, weights, kinds = [], [], [], [], []
     for number, layer in _fields(memoryview(content)):
         if number != 3:
             continue
@@ -175,7 +175,8 @@ def parse(content, tx, ty):
                 continue
             pairs = _packed(f.get(2, b"")).tolist()
             props = {keys[a]: values[b] for a, b in zip(pairs[::2], pairs[1::2])}
-            weight = penalty(_tags(props))
+            tags = _tags(props)
+            weight, kind = penalty(tags), nature(tags)
             if weight is None or (f[3] == 3 and props.get("class") != "path"):
                 continue
             for line in _lines(f[4], f[3] == 3):
@@ -188,9 +189,10 @@ def parse(content, tx, ty):
                 ends.append(end)
                 levels.append(np.full(n, _level(props), dtype=np.int8))
                 weights.append(np.full(n, weight, dtype=np.float32))
+                kinds.append(np.full(n, kind, dtype=np.uint8))
     if not parts:
-        return np.empty((0, 4)), np.empty(0, np.int8), np.empty(0, np.uint8), np.empty(0, np.float32)
-    seg, level, end, weight = (np.concatenate(v) for v in (parts, levels, ends, weights))
+        return np.empty((0, 4)), np.empty(0, np.int8), np.empty(0, np.uint8), np.empty(0, np.float32), np.empty(0, np.uint8)
+    seg, level, end, weight, kind = (np.concatenate(v) for v in (parts, levels, ends, weights, kinds))
     # les tuiles débordent un peu les unes sur les autres : chacune s'arrête à son bord
     d = seg[:, 2:] - seg[:, :2]
     t0, t1 = np.zeros(len(seg)), np.ones(len(seg))
@@ -205,7 +207,7 @@ def parse(content, tx, ty):
     inside &= t1 > t0
     end = np.where(t0 > 0, end | 1, end) | np.where(t1 < 1, 2, 0)
     seg = np.c_[seg[:, :2] + t0[:, None] * d, seg[:, :2] + t1[:, None] * d] + np.tile([tx * EXTENT, ty * EXTENT], 2)
-    return seg[inside], level[inside], end[inside].astype(np.uint8), weight[inside]
+    return seg[inside], level[inside], end[inside].astype(np.uint8), weight[inside], kind[inside]
 
 
 # ---------- zone ----------
@@ -222,7 +224,7 @@ def _to_degrees(x, y):
 
 
 class VectorPaths:
-    """Même usage que osm.OsmPaths : load() rend (lat, lon, arêtes, gêne) d'une zone."""
+    """Même usage que osm.OsmPaths : load() rend (lat, lon, arêtes, gêne, nature) d'une zone."""
 
     def __init__(self, folder, planarize, url=DEFAULT_URL):
         self.folder = Path(folder)
@@ -240,17 +242,17 @@ class VectorPaths:
         progress.phase("paths", len(tiles))
         with self._lock:
             parts = self._tiles(tiles, progress)
-        seg, level, ends, weight = (np.concatenate(v) for v in zip(*parts))
+        seg, level, ends, weight, kind = (np.concatenate(v) for v in zip(*parts))
         margin = 200 / 0.4  # les croisements juste hors cadre comptent aussi
         keep = ((np.maximum(seg[:, 0], seg[:, 2]) >= x0 - margin) & (np.minimum(seg[:, 0], seg[:, 2]) <= x1 + margin)
                 & (np.maximum(seg[:, 1], seg[:, 3]) >= y0 - margin) & (np.minimum(seg[:, 1], seg[:, 3]) <= y1 + margin))
         nodes, edges, source = self.planarize(seg[keep], level[keep], ends[keep], TOUCH)
-        weight = weight[keep][source]
+        weight, kind = weight[keep][source], kind[keep][source]
         lat, lon = _to_degrees(nodes[:, 0], nodes[:, 1])
         edges = np.sort(edges, axis=1)
         order = np.argsort(weight, kind="stable")  # deux voies confondues : la plus agréable
         edges, first = np.unique(edges[order], axis=0, return_index=True)
-        return lat, lon, edges.reshape(-1, 2).astype(np.int64), weight[order][first]
+        return lat, lon, edges.reshape(-1, 2).astype(np.int64), weight[order][first], kind[order][first]
 
     def _path(self, tile):
         return self.folder / f"v{FORMAT}_{tile[0]}_{tile[1]}.npz"
@@ -262,7 +264,7 @@ class VectorPaths:
             try:
                 fresh = time.time() - path.stat().st_mtime < MAX_AGE_S
                 with np.load(path) as f:
-                    found[t] = tuple(f[k] for k in ("seg", "level", "ends", "weight"))
+                    found[t] = tuple(f[k] for k in ("seg", "level", "ends", "weight", "kind"))
                 if not fresh:
                     missing.append(t)
                 else:
@@ -315,19 +317,19 @@ class VectorPaths:
         if budget["bytes"] > MAX_TOTAL:
             raise AreaTooLarge("zone trop volumineuse")
         try:
-            seg, level, ends, weight = parse(content, *tile)
+            found = parse(content, *tile)
         except (ValueError, IndexError, EOFError, OSError, zlib.error) as e:
             raise OsmError(f"tuile de rues illisible ({e})")
         if not content:  # pleine mer, ou adresse des tuiles périmée : on redemandera
             self._source = (0.0, None)
-            return seg, level, ends, weight
+            return found
         self.folder.mkdir(parents=True, exist_ok=True)
         path = self._path(tile)
         tmp = path.with_suffix(".tmp")
         with open(tmp, "wb") as f:
-            np.savez_compressed(f, seg=seg, level=level, ends=ends, weight=weight)
+            np.savez_compressed(f, **dict(zip(("seg", "level", "ends", "weight", "kind"), found)))
         os.replace(tmp, path)
-        return seg, level, ends, weight
+        return found
 
     @staticmethod
     def _get(url, progress):

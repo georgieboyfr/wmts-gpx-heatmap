@@ -66,6 +66,7 @@ SPORTS_DIR = "sports"  # <tiles>/sports/<sport>/...
 NEW_DIR = "new"  # nouveaux chemins de l'année : <tiles>/new/<année>/...
 HD_DIR = "hd"  # tuiles @2x calculées à la demande : <tiles>/hd/<couche>/...
 LAYER_DIRS = (YEARS_DIR, SPORTS_DIR, NEW_DIR, HD_DIR)
+PASSES_LISTED = 40  # sorties détaillées quand on touche un endroit
 TIMELINE_TOLERANCE_M = 5.0  # simplification des traces envoyées à l'animation
 TIMELINE_CACHE_SIZE = 3
 HOME_CELL_DEG = 0.5  # maille servant à trouver la région la plus fréquentée
@@ -1497,7 +1498,7 @@ class HeatmapEngine:
         dans une zone masquée, comme si aucune trace n'y existait."""
         pts = self.pts
         kx, ky = 111_320 * math.cos(math.radians(lat)), 111_130
-        nothing = {"count": 0, "first": None, "last": None, "years": [], "sports": {}}
+        nothing = {"count": 0, "first": None, "last": None, "years": [], "sports": {}, "items": []}
         for z_lat, z_lon, z_radius in (z["hidden"] for z in self.zones):
             if math.hypot((lon - z_lon) * kx, (lat - z_lat) * ky) < z_radius:
                 return nothing
@@ -1522,14 +1523,43 @@ class HeatmapEngine:
             files.update(self._read(f"SELECT seg_id, path FROM segments WHERE seg_id IN ({','.join('?' * len(part))})", part))
         names, seen = {code: name for name, code in SPORTS.items()}, {}
         for s, at in zip(found.tolist(), idx[near][first].tolist()):
-            seen.setdefault(files.get(s, s), (int(pts.year[at]), int(pts.day[at]), names.get(int(pts.sport[at]), "")))
-        dated = sorted((y, d) for y, d, _ in seen.values() if y and d)
-        sports = Counter(s for *_, s in seen.values() if s)
+            seen.setdefault(files.get(s, s), (int(pts.year[at]), int(pts.day[at]), names.get(int(pts.sport[at]), ""), s))
+        dated = sorted((y, d) for y, d, *_ in seen.values() if y and d)
+        sports = Counter(s for _, _, s, _ in seen.values() if s)
 
         def iso(when):
             return (datetime(when[0], 1, 1) + timedelta(days=when[1] - 1)).date().isoformat()
-        return {"count": len(seen), "first": iso(dated[0]) if dated else None, "last": iso(dated[-1]) if dated else None,
+        recent = sorted(seen.items(), key=lambda kv: kv[1][:2], reverse=True)[:PASSES_LISTED]
+        km = {}
+        if recent:
+            km = dict(self._read(f"SELECT path, length_m FROM ingested_files WHERE path IN ({','.join('?' * len(recent))})", [str(p) for p, _ in recent]))
+        items = [{"id": s, "date": iso((y, d)) if y and d else None, "sport": sport, "km": round(km[p] / 1000, 1) if km.get(p) else None}
+                 for p, (y, d, sport, s) in recent]
+        return {"count": len(seen), "items": items, "first": iso(dated[0]) if dated else None, "last": iso(dated[-1]) if dated else None,
                 "years": sorted(Counter(y for y, _ in dated).items()), "sports": dict(sports.most_common())}
+
+    def track(self, seg_id):
+        """Tracé de l'activité à laquelle appartient un segment, hors zones masquées : liste de
+        morceaux [[lat, lon]…]. None si elle est inconnue."""
+        segs = [r[0] for r in self._read("SELECT seg_id FROM segments WHERE path = (SELECT path FROM segments WHERE seg_id = ?)", (seg_id,))]
+        pts = self.pts
+        mine = pts.subset(np.isin(pts.seg, segs or [seg_id]))
+        for zone in self.zones:
+            cut = privacy.cut_disc(mine.seg, mine.lat, mine.lon, zone["hidden"]) if len(mine) else None
+            if cut is not None:
+                mine = Points(*cut[:3])
+        if not len(mine):
+            return None
+        out = []
+        for idx in np.split(np.arange(len(mine)), np.flatnonzero(np.diff(mine.seg)) + 1):
+            line = np.stack([mine.lat[idx], mine.lon[idx]], axis=1) / COORD_SCALE
+            if len(line) > 1:
+                out.append(np.round(line[simplify_track(line, TIMELINE_TOLERANCE_M)], 5).tolist())
+        return out
+
+    def year_totals(self, year):
+        """(activités, mètres) d'une année, doublons exclus."""
+        return self._read("SELECT COUNT(*), COALESCE(SUM(length_m), 0) FROM ingested_files WHERE ok = 1 AND year = ?", (year,))[0]
 
     def timeline(self, year) -> dict:
         """Traces d'une année dans l'ordre des jours, pour l'animation de la carte. Tirées des

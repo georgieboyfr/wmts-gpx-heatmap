@@ -5,14 +5,15 @@
 // le serveur cherche les boucles réelles qui la dessinent le mieux (voir gpsart.py).
 
 const ROUTE_COLOR = "#ff2e63", KNOWN_COLOR = "#8a94a6";
-const STREETS = '<a href="https://openfreemap.org">OpenFreeMap</a> <a href="https://www.openmaptiles.org/">&copy; OpenMapTiles</a>';
+const STREETS = '<a href="https://openfreemap.org">OpenFreeMap</a> <a href="https://www.openmaptiles.org/">&copy; OpenMapTiles</a>, <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>';
 
-function createRoutes(map, { base, T, config, forgotten, message, changed }) {
+function createRoutes(map, { base, T, config, forgotten, message, lang, changed }) {
   const el = (id) => document.getElementById(id);
   const routes = { active: false };
   if (!config) return routes;
   const R = T.routes;
   let mode = "discover", since = 0, shape = Object.keys(config.shapes)[0], strokes = [], closed = { draw: true, text: false }, job = null, poll = 0, result = null;
+  let vias = [], placing = false, kept = null;  // kept : le parcours affiché, une fois enregistré
   let marker = null, arrival = null, line = null, outline = null;
 
   // ---------- formulaire ----------
@@ -25,6 +26,10 @@ function createRoutes(map, { base, T, config, forgotten, message, changed }) {
   el("route-km").max = config.km[1];
   el("route-km").value = 10;
   config.prefer.forEach((p) => el("route-prefer").append(new Option(R.prefer[p], p)));
+
+  config.terrains.forEach((t) => el("route-terrain").append(new Option(R.terrains[t], t)));
+  el("route-via").textContent = R.via;
+  el("route-mode-saved").hidden = !config.keep;
 
   el("route-since").append(new Option(R.never, ""), ...forgotten.map((n) => new Option(R.since(n), n)));
 
@@ -43,7 +48,7 @@ function createRoutes(map, { base, T, config, forgotten, message, changed }) {
   }
 
   // texte et main levée : la forme n'est pas forcément une boucle
-  const discover = () => mode === "discover";
+  const discover = () => mode === "discover", library = () => mode === "saved";
   const free = () => shape === "draw" || shape === "text";
   const loop = () => !free() || closed[shape];
   const typed = () => [...el("route-text").value.replace(/<3/g, "♥").replace(/\s|\ufe0f/g, "")];
@@ -61,16 +66,26 @@ function createRoutes(map, { base, T, config, forgotten, message, changed }) {
     el("route-results").hidden = running || !result;
     for (const b of el("route-modes").children) b.setAttribute("aria-pressed", b.dataset.mode === mode);
     el("route-intro").hidden = !discover();
+    el("route-saved").hidden = !library();
+    for (const id of ["route-climb-row", "route-via-row"]) el(id).hidden = !discover();
+    for (const id of ["route-start-row", "route-km-row", "route-terrain-row", "route-search"]) el(id).hidden = library();
+    const top = Math.round((Number(el("route-km").value) * 80) / 100) * 100;  // plus de 80 m par km : déjà très raide
+    el("route-climb").max = Math.max(200, Math.min(2500, top));
+    const climb = Number(el("route-climb").value);
+    el("route-climb-value").textContent = climb ? `${climb} m` : R.anyClimb;
+    el("route-via").hidden = vias.length >= config.via;
+    el("route-via").setAttribute("aria-pressed", placing);
+    el("route-via-hint").textContent = placing ? R.viaTap : R.viaCount(vias.length);
     el("route-since-row").hidden = !discover() || !forgotten.length;
-    el("route-shapes").hidden = el("route-prefer-row").hidden = discover();
+    el("route-shapes").hidden = el("route-prefer-row").hidden = discover() || library();
     for (const b of el("route-shapes").children) b.setAttribute("aria-pressed", b.dataset.shape === shape);
-    el("route-pad-box").hidden = discover() || shape !== "draw";
-    el("route-text-box").hidden = discover() || shape !== "text";
-    el("route-ends").hidden = discover() || !free();
+    el("route-pad-box").hidden = discover() || library() || shape !== "draw";
+    el("route-text-box").hidden = discover() || library() || shape !== "text";
+    el("route-ends").hidden = discover() || library() || !free();
     for (const b of el("route-ends").children) b.setAttribute("aria-pressed", (b.dataset.closed === "1") === loop());
     el("route-text-hint").textContent = R.textHint(3 * Math.max(1, Math.min(config.chars, typed().length)));
     el("route-undo").disabled = el("route-clear").disabled = !strokes.length;
-    if (!discover() && shape === "draw") drawPad();
+    if (mode === "drawing" && shape === "draw") drawPad();
     el("route-km-value").textContent = `${el("route-km").value} km`;
     el("route-search").disabled = !ready();
   }
@@ -178,7 +193,19 @@ function createRoutes(map, { base, T, config, forgotten, message, changed }) {
       marker = L.marker(latlng, { draggable: true, title: R.start, icon: L.divIcon({ className: "route-start", iconSize: [26, 26] }) }).addTo(map);
     } else marker.setLatLng(latlng);
   }
-  map.on("click", (e) => { if (routes.active && !el("route-setup").hidden) setStart(e.latlng.wrap()); });
+  map.on("click", (e) => { 
+    if (!routes.active || el("route-setup").hidden || library()) return;
+    if (!placing) return setStart(e.latlng.wrap());
+    placing = false;
+    addVia(e.latlng.wrap());
+  });
+  function addVia(latlng) {
+    const pin = L.marker(latlng, { draggable: true, title: R.viaName, icon: L.divIcon({ className: "route-via-pin", iconSize: [24, 24] }) }).addTo(map);
+    pin.on("click", () => { if (!el("route-setup").hidden) { map.removeLayer(pin); vias = vias.filter((v) => v !== pin); render(); } });
+    vias.push(pin);
+    render();
+  }
+  el("route-via").addEventListener("click", () => { placing = !placing; render(); });
   el("route-here").hidden = !navigator.geolocation || !window.isSecureContext;
   el("route-here").addEventListener("click", () => {
     note(R.locating);
@@ -199,19 +226,27 @@ function createRoutes(map, { base, T, config, forgotten, message, changed }) {
     el("route-note").hidden = !text;
   }
 
-  async function call(path, options) {
-    const r = await fetch(`${base}/map/routes${path}`, { cache: "no-store", ...options });
+  async function call(path, options, root = "routes") {
+    // une réponse perdue (écran éteint, changement de réseau) ne doit pas bloquer la page ; l'envoi
+    // à Garmin peut, lui, prendre du temps
+    const limit = new AbortController(), timer = setTimeout(() => limit.abort(), /garmin$/.test(path) ? 120000 : 15000);
+    let r;
+    try {
+      r = await fetch(`${base}/map/${root}${path}`, { cache: "no-store", signal: limit.signal, ...options });
+    } catch (e) {
+      throw new Error(R.errors.network);
+    } finally { clearTimeout(timer); }
     const data = await r.json().catch(() => ({}));
     if (r.ok) return data;
-    const error = new Error(r.status === 409 ? R.errors.busy : r.status === 400 && data.detail ? data.detail : R.errors.error);
+    const error = new Error(root === "saved" && data.detail ? data.detail : r.status === 409 ? R.errors.busy : r.status === 400 && data.detail ? data.detail : R.errors.error);
     error.status = r.status;
     throw error;
   }
 
   async function start() {
     const at = marker.getLatLng();
-    const body = { lat: at.lat, lon: at.lng, km: Number(el("route-km").value), prefer: el("route-prefer").value, name: shape === "text" ? typed().join("").toUpperCase() : R.shapes[shape === "draw" ? "drawing" : shape], closed: loop() };
-    if (discover()) Object.assign(body, { discover: true, name: R.discoverName, since: Number(el("route-since").value) || null });
+    const body = { lat: at.lat, lon: at.lng, km: Number(el("route-km").value), prefer: el("route-prefer").value, name: shape === "text" ? typed().join("").toUpperCase() : R.shapes[shape === "draw" ? "drawing" : shape], closed: loop(), terrain: el("route-terrain").value };
+    if (discover()) Object.assign(body, { discover: true, name: R.discoverName, since: Number(el("route-since").value) || null, climb: Number(el("route-climb").value), via: vias.map((v) => { const p = v.getLatLng().wrap(); return [p.lat, p.lng]; }) });
     else if (shape === "draw") body.drawing = smoothed().map(([x, y]) => [x, -y]);
     else if (shape === "text") body.text = typed().join("");
     else body.shape = shape;
@@ -232,7 +267,7 @@ function createRoutes(map, { base, T, config, forgotten, message, changed }) {
     }
   }
 
-  function follow(id, misses) {
+  function follow(id, misses, wait = 700) {
     clearTimeout(poll);
     poll = setTimeout(async () => {
       let next;
@@ -248,11 +283,16 @@ function createRoutes(map, { base, T, config, forgotten, message, changed }) {
       if (!job || job.id !== id) return;  // fermée ou annulée entre-temps
       job = next;
       if (job.status === "running") { showProgress(); return follow(id, 0); }
-      if (job.status === "done") show(job);
+      if (job.status === "done") {
+        try { show(job); } catch (e) { console.error(e); clearRoute(); job = null; note(R.errors.error); }
+      }
       else { note(job.status === "failed" ? R.errors[job.error] || R.errors.error : ""); job = null; }
       render();
-    }, 700);
+    }, wait);
   }
+
+  // de retour sur la page : on redemande tout de suite où en est la recherche
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && job && job.status === "running" && job.id) follow(job.id, 0, 0); });
 
   function showProgress() {
     el("route-step").textContent = R.steps[job.step] || "";
@@ -271,6 +311,7 @@ function createRoutes(map, { base, T, config, forgotten, message, changed }) {
 
   function show(done) {
     result = done;
+    kept = done.saved || null;
     el("route-list").replaceChildren(...done.routes.map((r, i) => {
       const b = document.createElement("button");
       b.type = "button";
@@ -288,8 +329,10 @@ function createRoutes(map, { base, T, config, forgotten, message, changed }) {
     const r = result.routes[i];
     [...el("route-list").children].forEach((b, k) => b.setAttribute("aria-pressed", k === i));
     clearLines();
+    if (!result.saved) kept = null;
+    picked = i;
     const found = result.kind === "discover";
-    if (!found) outline = L.polyline(r.outline, { color: "#7b8aa0", weight: 2, dashArray: "4 6", interactive: false }).addTo(map);
+    if (!found && r.outline) outline = L.polyline(r.outline, { color: "#7b8aa0", weight: 2, dashArray: "4 6", interactive: false }).addTo(map);
     line = L.layerGroup([
       L.polyline(r.path, { color: "#fff", weight: 8, opacity: 0.85, interactive: false, attribution: STREETS }),
       ...(found ? r.parts.map(([fresh, a, b]) => L.polyline(r.path.slice(a, b + 1), { color: fresh ? ROUTE_COLOR : KNOWN_COLOR, weight: 5, interactive: false }))
@@ -300,8 +343,106 @@ function createRoutes(map, { base, T, config, forgotten, message, changed }) {
     el("route-legend").querySelector("[data-t=legendNew]").textContent = since ? R.legendForgotten : R.legendNew;
     el("route-legend").querySelector("[data-t=legendKnown]").textContent = since ? R.legendRecent : R.legendKnown;
     el("route-detail").textContent = found ? (since ? R.freshSince : R.fresh)(number(r.fresh_km, 1), Math.round((100 * r.fresh_km) / r.km)) : R.gap(r.gap) + (result.closed ? "" : ` · ${R.finish(number(r.back / 1000, 1))}`) + (result.prefer === "unseen" ? ` · ${R.liked.unseen(Math.round(r.liked * 100))}` : "");
-    el("route-gpx").href = `${base}/map/routes/${result.id}/${i + 1}.gpx`;
+    const extra = [r.climb === null || r.climb === undefined ? R.noClimb : R.up(r.climb)];
+    if (r.trail !== undefined) extra.push(R.soft(Math.round(100 * r.trail)));
+    el("route-detail").textContent = `${extra.join(" · ")} · ${el("route-detail").textContent}`;
+    drawProfile(el("route-profile"), r.profile, extra[0]);
+    el("route-gpx").href = result.saved ? `${base}/map/saved/${result.saved.id}.gpx` : `${base}/map/routes/${result.id}/${i + 1}.gpx`;
+    done("");
+    renderKept();
     map.fitBounds(L.latLngBounds(r.path).extend(L.latLngBounds(r.outline || r.path)), { paddingTopLeft: [24, 24], paddingBottomRight: [24, el("route").offsetHeight + 36] });
+  }
+
+  // ---------- enregistrer, partager, envoyer à la montre ----------
+
+  let picked = 0;
+  const day = (iso) => new Date(`${iso}T12:00:00Z`).toLocaleDateString(lang, { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+  function done(text) { el("route-done").textContent = text; }
+
+  function renderKept() {
+    el("route-keep").hidden = !config.keep;
+    el("route-save").textContent = kept ? R.isSaved : R.save;
+    el("route-save").disabled = !!kept;
+    el("route-garmin").hidden = !config.garmin;
+    el("route-shared").hidden = !kept || !kept.share;
+    if (kept && kept.share) el("route-qr").src = `${base}/map/saved/${kept.id}/qr.svg?${encodeURIComponent(kept.share.slice(-8))}`;
+  }
+
+  // partager ou envoyer enregistre d'abord : le parcours reste retrouvable
+  async function keep() {
+    if (kept) return kept;
+    const at = picked, from = result;
+    const saved = await call("", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ job: from.id, number: at + 1 }) }, "saved");
+    if (result === from && picked === at) kept = saved;
+    renderKept();
+    return saved;
+  }
+
+  async function act(button, work) {
+    note("");
+    button.disabled = true;
+    try { await work(); } catch (e) { done(""); note(e.message); }
+    button.disabled = false;
+    renderKept();
+  }
+  el("route-save").addEventListener("click", () => act(el("route-save"), keep));
+  el("route-garmin").addEventListener("click", () => act(el("route-garmin"), async () => {
+    done(R.sending);
+    const { id } = await keep();
+    const r = await call(`/${id}/garmin`, { method: "POST" }, "saved");
+    done(r.already ? R.already : R.sent(r.garmin.watch));
+  }));
+  el("route-share").addEventListener("click", () => act(el("route-share"), async () => {
+    const { id } = await keep();
+    const r = await call(`/${id}/share`, { method: "POST" }, "saved");
+    if (kept && kept.id === id) kept = { ...kept, share: r.share };
+    if (navigator.share) navigator.share({ title: r.name, url: r.share }).catch(() => {});
+  }));
+  el("route-copy").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(kept.share); done(R.copied); } catch (e) { done(kept.share); }
+  });
+  el("route-unshare").addEventListener("click", () => act(el("route-unshare"), async () => {
+    await call(`/${kept.id}/share`, { method: "DELETE" }, "saved");
+    kept = { ...kept, share: null };
+  }));
+
+  async function showLibrary() {
+    const box = el("route-saved");
+    let list;
+    try { list = await call("", {}, "saved"); } catch (e) { return note(e.message); }
+    if (!library()) return;
+    if (!list.length) {
+      const empty = document.createElement("p");
+      empty.className = "hint";
+      empty.textContent = R.noSaved;
+      return box.replaceChildren(empty);
+    }
+    box.replaceChildren(...list.map((r) => {
+      const row = document.createElement("div"), open = document.createElement("button"), name = document.createElement("strong"), about = document.createElement("span"), drop = document.createElement("button");
+      row.className = "saved-row";
+      open.type = drop.type = "button";
+      name.textContent = r.name;
+      about.className = "hint";
+      about.textContent = [`${number(r.km, 1)} km`, r.climb !== undefined ? R.up(r.climb) : "", r.run_on ? R.runOn(day(r.run_on)) : ""].filter(Boolean).join(" · ");
+      open.append(name, about);
+      open.addEventListener("click", async () => {
+        note("");
+        try {
+          const full = await call(`/${r.id}`, {}, "saved");
+          since = 0;
+          if (routes.active) show({ kind: full.kind, closed: full.closed, prefer: "none", routes: [full], saved: full });
+        } catch (e) { note(e.message); }
+      });
+      drop.textContent = "✕";
+      drop.setAttribute("aria-label", `${R.remove} : ${r.name}`);
+      drop.addEventListener("click", async () => {
+        if (!confirm(R.confirmRemove)) return;
+        try { await call(`/${r.id}`, { method: "DELETE" }, "saved"); } catch (e) { note(e.message); }
+        showLibrary();
+      });
+      row.append(open, drop);
+      return row;
+    }));
   }
 
   function clearLines() {
@@ -329,15 +470,18 @@ function createRoutes(map, { base, T, config, forgotten, message, changed }) {
     clearRoute();
     if (marker) map.removeLayer(marker);
     marker = null;
+    for (const v of vias) map.removeLayer(v);
+    vias = [];
+    placing = false;
     el("route").hidden = true;
     changed();
   }
   el("route-open").addEventListener("click", open);
   el("route-close").addEventListener("click", close);
-  for (const b of el("route-modes").children) b.addEventListener("click", () => { mode = b.dataset.mode; note(""); render(); });
-  el("route-km").addEventListener("input", render);
+  for (const b of el("route-modes").children) b.addEventListener("click", () => { mode = b.dataset.mode; placing = false; note(""); render(); if (library()) showLibrary(); });
+  for (const id of ["route-km", "route-climb"]) el(id).addEventListener("input", render);
   el("route-search").addEventListener("click", start);
   el("route-cancel").addEventListener("click", () => { stop(); render(); });
-  el("route-back").addEventListener("click", () => { job = null; clearRoute(); render(); });
+  el("route-back").addEventListener("click", () => { job = null; clearRoute(); render(); if (library()) showLibrary(); });
   return routes;
 }

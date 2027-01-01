@@ -30,11 +30,14 @@ KEEP_CELLS = 60  # gardés sur le disque
 QUERY_TIMEOUT_S = 90
 MAX_BYTES = 250 * 1024 * 1024
 RETRY_WAIT_S = 12
-FORMAT = 1
+FORMAT = 2
+MINOR, STREET, TRAIL = 0, 1, 2  # trottoir, piste ou allée ; rue ; chemin non revêtu
 
 WALKABLE = {"primary", "secondary", "tertiary", "residential", "living_street", "unclassified", "service", "track",
             "footway", "path", "pedestrian", "steps", "cycleway", "bridleway", "road"}
 PENALTY = {"steps": 1.35, "primary": 1.2, "secondary": 1.1, "service": 1.1, "track": 1.05}
+STREETS = {"primary", "secondary", "tertiary", "residential", "living_street", "unclassified", "pedestrian", "road"}
+UNPAVED = {"unpaved", "gravel", "fine_gravel", "compacted", "dirt", "earth", "ground", "grass", "sand", "mud", "rock", "pebblestone", "woodchips"}
 ALPINE = {"alpine_hiking", "demanding_alpine_hiking", "difficult_alpine_hiking"}
 
 
@@ -67,9 +70,17 @@ def penalty(tags):
     return p
 
 
+def nature(tags):
+    """Rue, chemin ou simple accès : pour préférer les sentiers, et compter les rues d'une commune."""
+    kind, surface = tags.get("highway", "").removesuffix("_link"), tags.get("surface")
+    if surface in UNPAVED or (surface is None and kind in ("path", "track", "bridleway")):
+        return TRAIL
+    return STREET if kind in STREETS else MINOR
+
+
 def parse(data):
-    """Réponse Overpass -> (identifiants, lat, lon, arêtes (indices), gêne)."""
-    ids, lat, lon, a, b, w = [], [], [], [], [], []
+    """Réponse Overpass -> (identifiants, lat, lon, arêtes (indices), gêne, nature)."""
+    ids, lat, lon, a, b, w, kinds = [], [], [], [], [], [], []
     for el in data["elements"]:
         if el["type"] == "node":
             ids.append(el["id"])
@@ -82,21 +93,22 @@ def parse(data):
                 a += nodes[:-1]
                 b += nodes[1:]
                 w += [p] * (len(nodes) - 1)
+                kinds += [nature(el.get("tags") or {})] * (len(nodes) - 1)
     ids = np.array(ids, dtype=np.int64)
     order = np.argsort(ids)
     ids, lat, lon = ids[order], np.array(lat, dtype=np.float64)[order], np.array(lon, dtype=np.float64)[order]
     ends = np.array([a, b], dtype=np.int64).reshape(2, -1)
-    w = np.array(w, dtype=np.float32)
+    w, kinds = np.array(w, dtype=np.float32), np.array(kinds, dtype=np.uint8)
     if len(ids):
         pos = np.minimum(np.searchsorted(ids, ends), len(ids) - 1)
         ok = (ids[pos] == ends).all(axis=0) & (ends[0] != ends[1])
-        pos, w = pos[:, ok], w[ok]
+        pos, w, kinds = pos[:, ok], w[ok], kinds[ok]
     else:
-        pos, w = np.empty((2, 0), dtype=np.int64), w[:0]
+        pos, w, kinds = np.empty((2, 0), dtype=np.int64), w[:0], kinds[:0]
     used = np.zeros(len(ids), dtype=bool)
     used[pos.ravel()] = True
     new = np.cumsum(used) - 1
-    return ids[used], lat[used], lon[used], new[pos].T.astype(np.int32), w
+    return ids[used], lat[used], lon[used], new[pos].T.astype(np.int32), w, kinds
 
 
 class AreaTooLarge(OsmError):
@@ -116,7 +128,7 @@ class OsmPaths:
         return [(r, c) for r in rows for c in cols]
 
     def load(self, south, west, north, east, progress):
-        """Réseau couvrant la zone, réduit à elle : (lat, lon, arêtes, gêne)."""
+        """Réseau couvrant la zone, réduit à elle : (lat, lon, arêtes, gêne, nature)."""
         cells = self.cells(south, west, north, east)
         if len(cells) > MAX_CELLS:
             raise AreaTooLarge("zone trop étendue")
@@ -132,12 +144,12 @@ class OsmPaths:
         lat = np.concatenate([p["lat"] for p in parts])[first]
         lon = np.concatenate([p["lon"] for p in parts])[first]
         edges = np.concatenate([np.searchsorted(ids, p["ids"][p["edges"]]).reshape(-1, 2) for p in parts])
-        weight = np.concatenate([p["weight"] for p in parts])
+        weight, kind = (np.concatenate([p[k] for p in parts]) for k in ("weight", "kind"))
         inside = (lat >= south) & (lat <= north) & (lon >= west) & (lon <= east)
         keep = inside[edges].any(axis=1)
-        edges, weight = np.sort(edges[keep], axis=1), weight[keep]
+        edges, weight, kind = np.sort(edges[keep], axis=1), weight[keep], kind[keep]
         edges, first = np.unique(edges, axis=0, return_index=True)
-        return lat, lon, edges, weight[first]
+        return lat, lon, edges, weight[first], kind[first]
 
     def _path(self, cell):
         return self.folder / f"{FORMAT}_{cell[0]}_{cell[1]}.npz"
@@ -145,7 +157,7 @@ class OsmPaths:
     @staticmethod
     def _read(path):
         with np.load(path) as f:
-            return {k: f[k] for k in ("ids", "lat", "lon", "edges", "weight")}
+            return {k: f[k] for k in ("ids", "lat", "lon", "edges", "weight", "kind")}
 
     def _cell(self, cell, progress):
         path = self._path(cell)
@@ -158,12 +170,12 @@ class OsmPaths:
             except Exception:
                 log.warning("Carré OpenStreetMap illisible, retéléchargé : %s", path.name)
         try:
-            ids, lat, lon, edges, weight = parse(self._download(cell, progress))
+            ids, lat, lon, edges, weight, kind = parse(self._download(cell, progress))
         except OsmError:
             if old is not None:  # mieux vaut des chemins anciens que rien
                 return old
             raise
-        found = {"ids": ids, "lat": lat, "lon": lon, "edges": edges, "weight": weight}
+        found = {"ids": ids, "lat": lat, "lon": lon, "edges": edges, "weight": weight, "kind": kind}
         self.folder.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         with open(tmp, "wb") as f:

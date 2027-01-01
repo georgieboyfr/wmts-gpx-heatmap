@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.1 — 2027-01-01
+
+### Improvements
+- **Never been there** displays much faster: working out which paths you already know takes about 25 times less computing per tile.
+- The map page shows the progress of the Strava heatmap while it loads.
+- A new button under the zoom controls centers the map on your current position.
+- The display settings of the map page can be folded into a single button. They start folded on phones, then stay as you left them.
+
 ## 1.5.0 — 2026-12-28
 
 ### Features

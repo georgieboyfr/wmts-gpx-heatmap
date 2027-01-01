@@ -15,7 +15,7 @@ function lang() {
 const LANG = lang();
 const T = {
   fr: { layer: "Couche", dark: "Fond sombre", all: "Toutes les années", current: "Année en cours", new: "Nouveaux chemins",
-    overlay: "Nouveaux chemins de l'année", stravaOverlay: "Heatmap Strava", stravaOff: "Masquée", strava: "Tout Strava", "strava-unseen": "Jamais parcouru",
+    overlay: "Nouveaux chemins de l'année", stravaOverlay: "Heatmap Strava", stravaOff: "Masquée", strava: "Tout Strava", "strava-unseen": "Jamais parcouru", "strava-unseen-all": "Jamais parcouru + rues calmes",
     locate: "Centrer sur ma position", locateDenied: "Position refusée : autorise-la pour ce site dans le navigateur.", locateFailed: "Position introuvable pour l'instant.",
     filters: "Affichage", showFilters: "Afficher les réglages", hideFilters: "Masquer les réglages",
     stravaLoading: (done, total) => `Chargement de Strava… ${done}/${total}`,
@@ -42,7 +42,7 @@ const T = {
         start: "Aucun chemin près du départ : déplace-le.", nothing: "Aucun parcours ne dessine cette forme ici. Essaie un autre départ, une autre distance ou une forme plus simple.",
         error: "La recherche a échoué." } }, },
   en: { layer: "Layer", dark: "Dark basemap", all: "All years", current: "Current year", new: "New paths",
-    overlay: "New paths this year", stravaOverlay: "Strava heatmap", stravaOff: "Hidden", strava: "All of Strava", "strava-unseen": "Never been there",
+    overlay: "New paths this year", stravaOverlay: "Strava heatmap", stravaOff: "Hidden", strava: "All of Strava", "strava-unseen": "Never been there", "strava-unseen-all": "Never been there + quiet streets",
     locate: "Center on my position", locateDenied: "Position denied: allow it for this site in the browser.", locateFailed: "Position not found for now.",
     filters: "Display", showFilters: "Show settings", hideFilters: "Hide settings",
     stravaLoading: (done, total) => `Loading Strava… ${done}/${total}`,
@@ -69,6 +69,8 @@ const T = {
         start: "No path near the start: move it.", nothing: "No route draws this shape here. Try another start, another distance or a simpler shape.",
         error: "The search failed." } }, },
 }[LANG];
+
+const STRAVA_FLAGS = { strava: "s", "strava-unseen": "u", "strava-unseen-all": "q" };  // dans l'adresse de la page
 
 function message(text) {
   $("message").textContent = text || "";
@@ -181,7 +183,7 @@ async function main() {
   $("overlay-new").checked = !!fresh && flags.includes("n");
   $("strava-row").hidden = !info.strava.length;
   $("strava").append(option({ id: "" }, T.stravaOff), ...info.strava.map((l) => option(l, T[l.id])));
-  if (info.strava.length) $("strava").value = flags.includes("s") ? info.strava[0].id : flags.includes("u") ? info.strava[1].id : "";
+  if (info.strava.length) $("strava").value = (Object.entries(STRAVA_FLAGS).find(([, f]) => flags.includes(f)) || [""])[0];
   $("dark").checked = layerId ? flags.includes("d") : matchMedia("(prefers-color-scheme: dark)").matches;
 
   const map = L.map("map", { minZoom: 2, maxZoom: 19 });
@@ -244,7 +246,7 @@ async function main() {
 
   function remember() {
     const c = map.getCenter();
-    const opts = ($("dark").checked ? "d" : "") + ($("overlay-new").checked ? "n" : "") + ({ strava: "s", "strava-unseen": "u" }[$("strava").value] || "") || "-";
+    const opts = ($("dark").checked ? "d" : "") + ($("overlay-new").checked ? "n" : "") + (STRAVA_FLAGS[$("strava").value] || "") || "-";
     history.replaceState(null, "", `#${map.getZoom()}/${c.lat.toFixed(5)}/${c.lng.toFixed(5)}/${encodeURIComponent($("layer").value)}/${opts}`);
     if (!player.active && !routes.active) message(!info.bounds ? T.empty : map.getZoom() < minZoom ? T.zoom(minZoom, 19) : stravaDown ? T.stravaError : "");
   }

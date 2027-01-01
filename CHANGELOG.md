@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.3 — 2027-01-01
+
+### Improvements
+- **Never been there** no longer misses moderately popular streets, nor cuts them next to busier ones: streets are now recognized by their shape on the Strava heatmap, not only by their brightness. Colors are brighter.
+- New choice **Never been there + quiet streets** on the map page, also served as `/tiles/strava-unseen-all/...`.
+
 ## 1.5.2 — 2027-01-01
 
 ### Fixes

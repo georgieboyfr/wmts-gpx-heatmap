@@ -25,6 +25,7 @@ log = logging.getLogger("strava")
 
 LAYER = "strava"
 UNSEEN_LAYER = "strava-unseen"
+QUIET_LAYER = "strava-unseen-all"  # rues calmes comprises
 ZOOM = (3, 15)
 REF_ZOOM = 12  # zoom où l'on juge si un chemin est fréquenté (voir unseen_detail)
 # adresse réduite à un hôte : chemins de strava-heatmap-proxy. Chez Strava, « run » regroupe
@@ -38,6 +39,9 @@ CACHE_S = 6 * 3600
 
 UNSEEN_RADIUS_M = 35.0  # plus près que ça d'une de ses traces, un chemin est connu (écarts du GPS)
 MIN_HEAT = 0.5  # éclat d'un pixel sous lequel il ne s'agit que de quelques passages isolés
+LEAST = 0.34  # et sous lequel une rue n'est pas retenue, même bien dessinée
+LEAST_QUIET = 0.2  # idem quand on demande aussi les rues calmes
+RIDGE = 0.12  # relief minimal d'un axe, en proportion de la fréquentation
 MIN_PIXELS = 40  # morceaux plus petits (tuile de 512 px) : restes en bordure d'un chemin connu
 
 
@@ -158,6 +162,25 @@ def _heat(tile):
     return tile[..., :3].max(axis=2) / 255.0 * (tile[..., 3] / 255.0)
 
 
+def _ridges(heat, sigma):
+    """Axes des traits, clairs ou sombres : là où la fréquentation forme une crête, jugée en
+    proportion de sa propre hauteur. Une rue calme reste ainsi visible à côté d'un boulevard."""
+    xx, yy, xy = (ndimage.gaussian_filter(heat, sigma, order=o) for o in ((0, 2), (2, 0), (1, 1)))
+    across = (xx + yy) / 2 - np.sqrt(((xx - yy) / 2) ** 2 + xy ** 2)  # courbure en travers du trait
+    return -across * sigma ** 2 > RIDGE * ndimage.gaussian_filter(heat, sigma) + 0.004
+
+
+def _popular(heat, least):
+    """Chemins fréquentés d'une tuile : ce qui brille, et les axes des rues au-dessus de `least`."""
+    return (heat >= MIN_HEAT) | ((heat >= least) & _ridges(heat, 1.0))
+
+
+def _brighter(color):
+    """Couleurs remontées à un éclat lisible sur un fond sombre comme sur un fond clair."""
+    top = color.max(axis=2, keepdims=True).astype(np.float32)
+    return np.clip(color * np.maximum(1, 215 / np.maximum(top, 1)), 0, 255).astype(np.uint8)
+
+
 def _without_crumbs(keep, smallest):
     labels, count = ndimage.label(keep, structure=np.ones((3, 3)))
     if not count:
@@ -175,7 +198,7 @@ def _png(tile):
     return out.getvalue()
 
 
-def unseen(content: bytes, known_mask) -> bytes:
+def unseen(content: bytes, known_mask, least=LEAST) -> bytes:
     """PNG de la tuile réduite aux chemins fréquentés jamais parcourus, jusqu'au zoom REF_ZOOM.
     `known_mask(échelle)` rend les pixels proches de ses propres traces, ou None.
 
@@ -183,11 +206,11 @@ def unseen(content: bytes, known_mask) -> bytes:
     connu. On ne juge donc que son axe, puis tout le trait suit le sort de l'axe le plus proche."""
     tile, scale = _rgba(content)
     heat = _heat(tile)
-    hot = heat >= MIN_HEAT
-    axis = hot & (heat >= ndimage.maximum_filter(heat, size=3) - 0.04)
+    hot = _popular(heat, least)
+    axis = hot & _ridges(heat, 1.0)
     known = known_mask(scale)
     fresh = axis if known is None else axis & ~known
-    fresh = _without_crumbs(fresh, 4 * scale)
+    fresh = _without_crumbs(fresh, 7 * scale)
     if not fresh.any():
         return _png(np.zeros_like(tile))
     nearest = ndimage.distance_transform_edt(~axis, return_distances=False, return_indices=True)
@@ -196,12 +219,13 @@ def unseen(content: bytes, known_mask) -> bytes:
     gap, source = ndimage.distance_transform_edt(~fresh, return_indices=True)
     keep |= gap <= 0.5 * scale
     out = tile[tuple(source)]
+    out[..., :3] = _brighter(out[..., :3])
     out[..., 3] = 255
     out[~keep] = 0
     return _png(out)
 
 
-def unseen_detail(content: bytes, known_mask, overview: bytes, column: int, row: int, parts: int) -> bytes:
+def unseen_detail(content: bytes, known_mask, overview: bytes, column: int, row: int, parts: int, least=LEAST) -> bytes:
     """Même chose au-delà de REF_ZOOM. `overview` est la tuile de REF_ZOOM qui contient celle-ci,
     à la case (column, row) d'un découpage en parts × parts. Strava étale ses couleurs selon le
     zoom : une même rue, orange de loin, devient sombre de près. La fréquentation et la couleur
@@ -213,7 +237,7 @@ def unseen_detail(content: bytes, known_mask, overview: bytes, column: int, row:
     pad = 2
     wide = np.pad(whole, ((pad, pad), (pad, pad), (0, 0)), mode="edge")
     crop = wide[row * step:(row + 1) * step + 2 * pad, column * step:(column + 1) * step + 2 * pad]
-    hot = _without_crumbs(_heat(crop) >= MIN_HEAT, 10)  # bouts de rue juste au seuil
+    hot = _without_crumbs(_popular(_heat(crop), least), 8)  # bouts de rue juste au seuil
     if not hot.any():
         return _png(np.zeros_like(tile))
     source = ndimage.distance_transform_edt(~hot, return_distances=False, return_indices=True)
@@ -227,13 +251,12 @@ def unseen_detail(content: bytes, known_mask, overview: bytes, column: int, row:
         return np.array(big)[edge:edge + size, edge:edge + size]
     popular = enlarge(color[..., 3], Image.NEAREST) > 0
     heat = _heat(tile)
-    # le trait d'une rue est ce qui ressort de son voisinage, quelle que soit sa couleur
-    line = (heat >= 0.12) & (heat >= 0.6 * ndimage.maximum_filter(heat, size=12 * scale + 1))
+    line = (heat >= MIN_HEAT) | ((heat >= 0.1) & _ridges(heat, 1.25 * scale))
     keep = line & popular
     known = known_mask(scale)
     if known is not None:
         keep &= ~known
     keep = _without_crumbs(keep, MIN_PIXELS * scale * scale / 4)
-    out = np.dstack([enlarge(color[..., :3], Image.BILINEAR), np.full((size, size), 255, dtype=np.uint8)])
+    out = np.dstack([_brighter(enlarge(color[..., :3], Image.BILINEAR)), np.full((size, size), 255, dtype=np.uint8)])
     out[~keep] = 0
     return _png(out)

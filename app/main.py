@@ -530,7 +530,9 @@ def strava_zoom(unseen=False):
     return [max(lo, engine.params.min_zoom), min(hi, engine.params.max_zoom)] if unseen else [lo, hi]
 
 
-def _strava_tile(z, x, y, unseen):
+def _strava_tile(z, x, y, least=None):
+    """`least` : fréquentation à partir de laquelle un chemin inconnu est montré, None pour tout Strava."""
+    unseen = least is not None
     lo, hi = strava_zoom(unseen)
     if not strava_relay.enabled or not lo <= z <= hi or x >= 2 ** z or y >= 2 ** z:
         raise HTTPException(404, "Tuile Strava indisponible")
@@ -544,8 +546,8 @@ def _strava_tile(z, x, y, unseen):
                 overview = strava_relay.tile(strava.REF_ZOOM, x >> up, y >> up) if up > 0 else None
             except strava.StravaError:
                 overview = None  # à défaut, on juge sur la tuile seule
-            tile = (strava.unseen_detail(tile[0], known, overview[0], x % 2 ** up, y % 2 ** up, 2 ** up) if overview
-                    else strava.unseen(tile[0], known)), "image/png"
+            tile = (strava.unseen_detail(tile[0], known, overview[0], x % 2 ** up, y % 2 ** up, 2 ** up, least) if overview
+                    else strava.unseen(tile[0], known, least)), "image/png"
     except strava.StravaError:
         return Response("Heatmap Strava injoignable", status_code=502, headers={"Cache-Control": "no-store"})
     if tile is None:
@@ -559,13 +561,19 @@ def _strava_tile(z, x, y, unseen):
 @app.get(f"/tiles/{strava.LAYER}/{{z:int}}/{{x:int}}/{{y:int}}.png")
 def strava_tile(z: int, x: int, y: int):
     """Heatmap globale Strava, relayée depuis l'adresse réglée dans l'admin."""
-    return _strava_tile(z, x, y, False)
+    return _strava_tile(z, x, y)
 
 
 @app.get(f"/tiles/{strava.UNSEEN_LAYER}/{{z:int}}/{{x:int}}/{{y:int}}.png")
 def strava_unseen_tile(z: int, x: int, y: int):
     """Chemins fréquentés sur Strava où aucune de ses traces ne passe."""
-    return _strava_tile(z, x, y, True)
+    return _strava_tile(z, x, y, strava.LEAST)
+
+
+@app.get(f"/tiles/{strava.QUIET_LAYER}/{{z:int}}/{{x:int}}/{{y:int}}.png")
+def strava_quiet_tile(z: int, x: int, y: int):
+    """La même, rues calmes comprises."""
+    return _strava_tile(z, x, y, strava.LEAST_QUIET)
 
 
 @app.get("/tiles/{layer}/{z:int}/{x:int}/{y:int}@2x.png")
@@ -616,7 +624,8 @@ def map_timeline(year: int, request: Request):
 def map_info():
     return {"title": TITLE, "zoom": [engine.params.min_zoom, engine.params.max_zoom],
             "bounds": engine.data_bounds(), "home": engine.home(), "groups": sports.GROUPS,
-            "strava": [{"id": strava.LAYER, "zoom": strava_zoom()}, {"id": strava.UNSEEN_LAYER, "zoom": strava_zoom(True)}]
+            "strava": [{"id": strava.LAYER, "zoom": strava_zoom()}, {"id": strava.UNSEEN_LAYER, "zoom": strava_zoom(True)},
+                       {"id": strava.QUIET_LAYER, "zoom": strava_zoom(True)}]
             if strava_relay.enabled else [],
             "routes": {"km": gpsart.KM, "chars": lettering.MAX_CHARS, "shapes": {k: v.round(3).tolist() for k, v in gpsart.SHAPES.items()},
                        "prefer": [p for p in gpsart.PREFERENCES if p != "popular" or strava_relay.enabled]} if routes_enabled() else None,
@@ -994,7 +1003,7 @@ def _strava_status(request):
     base = public_base(request, prefix)
     return {"url": strava_relay.url, "from_env": bool(ENV_STRAVA_URL) and settings.strava_url is None,
             "tiles": {ident: f"{base}/tiles/{ident}/{{z}}/{{x}}/{{y}}.png"
-                      for ident in (strava.LAYER, strava.UNSEEN_LAYER)}}
+                      for ident in (strava.LAYER, strava.UNSEEN_LAYER, strava.QUIET_LAYER)}}
 
 
 @admin.get("/api/strava")

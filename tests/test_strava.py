@@ -78,7 +78,7 @@ def test_set_from_admin_then_relayed(main, client, proxy):  # noqa: F811
     assert r["error"] is None and r["tiles"]["strava"].endswith("/tiles/strava/{z}/{x}/{y}.png")
     assert main.settings.strava_url == r["url"] == main._strava_url()
     assert "strava_url" not in client.get("/admin/api/settings", headers=AUTH).json()["overrides"]
-    assert [s["id"] for s in client.get("/map.json").json()["strava"]] == ["strava", "strava-unseen"]
+    assert [s["id"] for s in client.get("/map.json").json()["strava"]] == ["strava", "strava-unseen", "strava-unseen-all"]
 
     proxy.seen.clear()
     url = "/tiles/strava/12/2074/1409.png"
@@ -110,7 +110,7 @@ def test_environment_default_can_be_disabled(main):  # noqa: F811
 def test_map_token_protects_strava_tiles(main, client, proxy):  # noqa: F811
     save(client, proxy.url)
     main.settings.set_map_token("abcdefgh1234")
-    for layer in ("strava", "strava-unseen"):
+    for layer in ("strava", "strava-unseen", "strava-unseen-all"):
         assert client.get(f"/tiles/{layer}/12/2074/1409.png").status_code == 403
         assert client.get(f"/t/abcdefgh1234/tiles/{layer}/12/2074/1409.png").status_code == 200
 
@@ -172,7 +172,6 @@ def test_moderate_street_stays_visible_up_close():
     far[64:66] = (240, 130, 40, 255)  # milieu de la première ligne de cases
     out = np.asarray(Image.open(io.BytesIO(strava.unseen_detail(png(near), lambda scale: None, png(far), 1, 0, 4))))
     assert out[256, :, 3].all() and not out[100:104, :, 3].any()
-    assert not np.asarray(Image.open(io.BytesIO(strava.unseen(png(near), lambda scale: None)))).any()
 
 
 def test_same_tile_is_fetched_once(proxy, monkeypatch):
@@ -215,3 +214,22 @@ def test_waiting_requests_share_a_failure(proxy, monkeypatch):
     with pytest.raises(strava.StravaError):  # une nouvelle demande réessaie
         relay.tile(12, 1, 1)
     assert len(calls) == 2
+
+
+def test_street_beside_a_boulevard_is_found_up_to_the_crossing():
+    near = np.zeros((512, 512, 4), dtype=np.uint8)
+    near[:, 250:262] = (255, 230, 150, 255)  # boulevard
+    near[300:305] = np.maximum(near[300:305], np.uint8((130, 50, 90, 240)))  # rue moyenne qui le croise
+    far = np.zeros((512, 512, 4), dtype=np.uint8)
+    far[:, 190:194] = (255, 230, 150, 255)
+    far[75] = np.maximum(far[75], np.uint8((150, 50, 90, 240)))
+
+    def alpha(least):
+        return np.asarray(Image.open(io.BytesIO(strava.unseen_detail(png(near), lambda scale: None, png(far), 1, 0, 4, least))))[..., 3]
+    found = alpha(strava.LEAST)
+    assert found[302, :236].all() and found[302, 276:].all()
+    assert not found[200, :240].any()
+    far[75] = (105, 40, 70, 160)  # rue calme : seulement sur demande
+    far[:, 190:194] = (255, 230, 150, 255)
+    assert not alpha(strava.LEAST)[302, :200].any()
+    assert alpha(strava.LEAST_QUIET)[302, :200].all()

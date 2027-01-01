@@ -197,6 +197,25 @@ def search(x, y, edges, length, weight, liked, shape, closed, retraced, start, t
             for k, m in enumerate(metrics[:n])]
 
 
+def search_loops(x, y, edges, length, weight, fresh, liked, start, target_m, threads, state):
+    """Boucles passant par le plus de chemins nouveaux : liste de {length, fresh, path (indices)}."""
+    x, y, length, weight, fresh, liked = (np.ascontiguousarray(v, dtype=np.float32) for v in (x, y, length, weight, fresh, liked))
+    a, b = (np.ascontiguousarray(edges[:, k], dtype=np.int32) for k in (0, 1))
+    metrics, sizes = np.zeros((MAX_ROUTES, 4), dtype=np.float32), np.zeros(MAX_ROUTES, dtype=np.int32)
+    paths = np.zeros((MAX_ROUTES, PATH_CAP), dtype=np.int32)
+    cf, ci = ctypes.c_float, ctypes.c_int
+
+    def ptr(v):
+        return v.ctypes.data_as(ctypes.POINTER(cf if v.dtype == np.float32 else ci))
+    fn = _library().discovery_search
+    fn.restype = ci
+    n = fn(ci(len(x)), ptr(x), ptr(y), ci(len(a)), ptr(a), ptr(b), ptr(length), ptr(weight), ptr(fresh), ptr(liked), ci(int(start)),
+           cf(target_m), ci(threads), ptr(state), ci(MAX_ROUTES), ci(PATH_CAP), ptr(metrics), ptr(sizes), ptr(paths))
+    if n < 0:
+        raise JobCancelled()
+    return [{"length": float(m[0]), "fresh": float(m[1]), "path": paths[k, :sizes[k]].copy()} for k, m in enumerate(metrics[:n])]
+
+
 # ---------- préférences ----------
 
 def strava_heat(relay, lat, lon, progress):
@@ -263,31 +282,71 @@ class RouteError(Exception):
         self.code = code
 
 
-def find_routes(paths, lat, lon, km, shape, prefer, points, relay, threads, progress, state, closed=True, retraced=0.0, rotation=ROTATION):
-    m_lon = M_LAT * 1.0017 * math.cos(math.radians(lat))
-    west, south, east, north = _reach(shape, closed, rotation, km * 1000)
-    try:
-        nlat, nlon, edges, weight = paths.load(lat + south / M_LAT, lon + west / m_lon, lat + north / M_LAT, lon + east / m_lon, progress)
-    except osm.AreaTooLarge:
-        raise RouteError("large")
-    except osm.OsmError as e:
-        log.warning("Chemins OpenStreetMap indisponibles : %s", e)
-        raise RouteError("paths")
-    if not len(edges):
+class Network:
+    """Chemins à pied autour d'un départ, en mètres depuis lui, réduits à ce qu'on peut rejoindre."""
+
+    def __init__(self, paths, lat, lon, box, progress):
+        self.lat, self.lon = lat, lon
+        self.m_lon = m_lon = M_LAT * 1.0017 * math.cos(math.radians(lat))
+        west, south, east, north = box
+        try:
+            nlat, nlon, edges, weight = paths.load(lat + south / M_LAT, lon + west / m_lon, lat + north / M_LAT, lon + east / m_lon, progress)
+        except osm.AreaTooLarge:
+            raise RouteError("large")
+        except osm.OsmError as e:
+            log.warning("Chemins OpenStreetMap indisponibles : %s", e)
+            raise RouteError("paths")
+        if not len(edges):
+            raise RouteError("nothing")
+        # seul le réseau relié au départ compte (pas une allée close, ni l'autre rive sans pont)
+        _, group = connected_components(coo_matrix((np.ones(len(edges)), edges.T), shape=(len(nlat),) * 2), directed=False)
+        self.x, self.y = (nlon - lon) * m_lon, (nlat - lat) * M_LAT
+        near = np.hypot(self.x, self.y)
+        main = np.bincount(group[edges[:, 0]]).argmax()
+        near[group != main] = np.inf
+        self.start = int(near.argmin())
+        if near[self.start] > START_REACH_M:
+            raise RouteError("start")
+        kept = group[edges[:, 0]] == main
+        self.edges, self.weight = edges[kept], weight[kept]
+        a, b = self.edges.T
+        self.length = np.hypot(self.x[a] - self.x[b], self.y[a] - self.y[b])
+        self.mid_lat, self.mid_lon = (nlat[a] + nlat[b]) / 2, (nlon[a] + nlon[b]) / 2
+
+    def place(self, px, py):
+        return [[round(self.lat + float(v) / M_LAT, 6), round(self.lon + float(u) / self.m_lon, 6)] for u, v in zip(px, py)]
+
+
+def find_loops(paths, lat, lon, km, points, relay, threads, progress, state):
+    """Boucles de découverte : le plus possible de chemins jamais pris."""
+    reach = min(0.34 * km * 1000 + 300, 6000)
+    net = Network(paths, lat, lon, (-reach, -reach, reach, reach), progress)
+    fresh = 1.0 - already_taken(points, net.mid_lat, net.mid_lon)
+    heat = strava_heat(relay, net.mid_lat, net.mid_lon, progress) if relay is not None and relay.enabled else None
+    weight = net.weight * np.where(fresh > 0, 1.0, 2.2)
+    if heat is not None:  # entre deux rues nouvelles, celle que les autres coureurs choisissent
+        weight = weight * (1.3 - 0.4 * heat)
+    progress.phase("loops")
+    loops = search_loops(net.x, net.y, net.edges, net.length, weight, fresh, heat if heat is not None else np.zeros(len(fresh)),
+                         net.start, km * 1000, threads, state)
+    if not loops:
         raise RouteError("nothing")
-    # seul le réseau relié au départ compte (pas une allée close, ni l'autre rive sans pont)
-    _, group = connected_components(coo_matrix((np.ones(len(edges)), edges.T), shape=(len(nlat),) * 2), directed=False)
-    x, y = (nlon - lon) * m_lon, (nlat - lat) * M_LAT
-    near = np.hypot(x, y)
-    main = np.bincount(group[edges[:, 0]]).argmax()
-    near[group != main] = np.inf
-    start = int(near.argmin())
-    if near[start] > START_REACH_M:
-        raise RouteError("start")
-    edges, weight = edges[group[edges[:, 0]] == main], weight[group[edges[:, 0]] == main]
-    a, b = edges.T
-    length = np.hypot(x[a] - x[b], y[a] - y[b])
-    mlat, mlon = (nlat[a] + nlat[b]) / 2, (nlon[a] + nlon[b]) / 2
+    new = {(int(a), int(b)): bool(f) for (a, b), f in zip(net.edges, fresh)}
+    routes = []
+    for r in loops:
+        p = r["path"]
+        flags = [new[(min(a, b), max(a, b))] for a, b in zip(p[:-1].tolist(), p[1:].tolist())]
+        cuts = [0, *(i for i in range(1, len(flags)) if flags[i] != flags[i - 1]), len(flags)]
+        routes.append({"km": round(r["length"] / 1000, 2), "fresh_km": round(r["fresh"] / 1000, 2), "back": 0,
+                       "path": net.place(net.x[p], net.y[p]),
+                       # portions [nouvelle ?, premier point, dernier point]
+                       "parts": [[flags[i], i, j] for i, j in zip(cuts, cuts[1:])]})
+    return {"kind": "discover", "closed": True, "routes": routes}
+
+
+def find_routes(paths, lat, lon, km, shape, prefer, points, relay, threads, progress, state, closed=True, retraced=0.0, rotation=ROTATION):
+    net = Network(paths, lat, lon, _reach(shape, closed, rotation, km * 1000), progress)
+    x, y, edges, weight, length, mlat, mlon, start = net.x, net.y, net.edges, net.weight, net.length, net.mid_lat, net.mid_lon, net.start
     liked, applied = np.zeros(len(edges)), "none"
     if prefer == "popular" and relay.enabled:
         heat = strava_heat(relay, mlat, mlon, progress)
@@ -301,14 +360,12 @@ def find_routes(paths, lat, lon, km, shape, prefer, points, relay, threads, prog
     if not routes:
         raise RouteError("nothing")
 
-    def place(px, py):
-        return [[round(lat + float(v) / M_LAT, 6), round(lon + float(u) / m_lon, 6)] for u, v in zip(px, py)]
     def back(r):  # distance à vol d'oiseau entre l'arrivée et le départ
         a, b = r["path"][0], r["path"][-1]
         return round(math.hypot(x[a] - x[b], y[a] - y[b]))
-    return {"prefer": applied, "closed": closed, "routes": [{
+    return {"kind": "drawing", "prefer": applied, "closed": closed, "routes": [{
         "km": round(r["length"] / 1000, 2), "gap": round(r["gap"]), "liked": round(r["liked"], 2), "back": back(r),
-        "path": place(x[r["path"]], y[r["path"]]), "outline": place(*r["outline"].T)} for r in routes]}
+        "path": net.place(x[r["path"]], y[r["path"]]), "outline": net.place(*r["outline"].T)} for r in routes]}
 
 
 def gpx(route, name):
@@ -344,7 +401,7 @@ class RouteJob:
         self.state[2] = 1
 
     def to_dict(self):
-        done, total = (int(self.state[0]), int(self.state[1])) if self.step == "search" else (self.done, self.total)
+        done, total = (int(self.state[0]), int(self.state[1])) if self.step in ("search", "loops") else (self.done, self.total)
         return {"id": self.id, "status": self.status, "step": self.step, "progress": min(done / total, 1) if total else 0,
                 "error": self.error, **(self.result or {})}
 
@@ -361,7 +418,7 @@ class RouteFinder:
     def get(self, job_id):
         return self._jobs.get(job_id)
 
-    def submit(self, name, **request):
+    def submit(self, name, find=find_routes, **request):
         """Lance la recherche, ou rend None si une autre est en cours."""
         with self._lock:
             if any(j.status == "running" for j in self._jobs.values()):
@@ -370,12 +427,12 @@ class RouteFinder:
             self._jobs[job.id] = job
             while len(self._jobs) > KEEP_JOBS:
                 self._jobs.popitem(last=False)
-        threading.Thread(target=self._run, args=(job, request), daemon=True, name="gpsart").start()
+        threading.Thread(target=self._run, args=(job, find, request), daemon=True, name="gpsart").start()
         return job
 
-    def _run(self, job, request):
+    def _run(self, job, find, request):
         try:
-            job.result = find_routes(self.paths, threads=self.threads, progress=job, state=job.state, **request)
+            job.result = find(self.paths, threads=self.threads, progress=job, state=job.state, **request)
             job.status = "done"
         except JobCancelled:
             job.status = "cancelled"

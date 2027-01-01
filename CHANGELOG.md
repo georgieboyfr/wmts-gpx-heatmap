@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.0 — 2027-01-01
+
+### Features
+- **Discovery loops**: *Create a route* on the map page now suggests loops of the distance you want, through as many streets and paths you have never taken as possible. New and known parts are told apart on the map, and each loop downloads as GPX. With the Strava heatmap set up, streets other runners choose are preferred.
+- **Not taken for 1, 2, 3 or 5 years**: a new kind of layer on the map page, with the paths you have not been back to. Also served as `/tiles/forgotten-2/...`. Discovery loops can count them as new.
+- **Tap the map** to see how many of your activities went there, the first and the last one, by sport and by year. Nothing shows inside a hidden zone.
+
 ## 1.5.3 — 2027-01-01
 
 ### Improvements

@@ -30,10 +30,10 @@ import sqlite3
 import tempfile
 import threading
 import time
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import mercantile
@@ -71,6 +71,7 @@ TIMELINE_CACHE_SIZE = 3
 HOME_CELL_DEG = 0.5  # maille servant à trouver la région la plus fréquentée
 LAYER_CACHE_SIZE = 6  # sous-ensembles de points par couche gardés en mémoire
 HD_SCALE = 2
+FORGOTTEN_YEARS = (1, 2, 3, 5)
 HD_THREADS = 2  # rendus @2x simultanés : une carte en demande une dizaine d'un coup
 NEAR_MAX_PX = 60  # demi-largeur maximale du couloir autour des traces (near_tracks)
 NEAR_MIN_PX = 1.5  # et minimale, en pixels de la tuile rendue : deux cartes ne tombent pas au pixel près
@@ -91,6 +92,12 @@ def _file_signature(path):
     except FileNotFoundError:
         return None
     return st.st_mtime, st.st_size
+
+
+def _years_ago(years) -> int:
+    """Il y a `years` ans jour pour jour, sous la forme année * 1000 + jour de l'année."""
+    now = datetime.now(timezone.utc)
+    return (now.year - years) * 1000 + now.timetuple().tm_yday
 
 
 def _day_of_year(ts) -> int:
@@ -490,6 +497,10 @@ class HeatmapEngine:
         self._preview_cache = SelectionCache()
         self._hd_cache = SelectionCache()
         self._near_cache = SelectionCache()
+        self._past_lock = threading.Lock()
+        # (points visibles, {(quoi, date limite): points}, {(date limite, z, x, y, échelle): PNG})
+        self._past = (None, OrderedDict(), OrderedDict())
+        self._past_selection = SelectionCache()
         self._hd_slots = threading.Semaphore(HD_THREADS)
         self._visible_lock = threading.Lock()
         self._visible_cache = (None, None, None)  # (points, zones, points visibles)
@@ -1422,6 +1433,103 @@ class HeatmapEngine:
             home = [(float(v) + 0.5) * HOME_CELL_DEG for v in cells[:, counts.argmax()]]
         self._home_cache = (pts, home)
         return home
+
+    # ---------- temps écoulé depuis le dernier passage ----------
+
+    def forgotten_years(self):
+        """Durées proposées : celles où au moins une activité datée est plus ancienne."""
+        pts = self.visible_points()
+        dated = pts.year > 0
+        if not dated.any():
+            return []
+        oldest = int((pts.year[dated].astype(np.int64) * 1000 + pts.day[dated]).min())
+        return [n for n in FORGOTTEN_YEARS if oldest < _years_ago(n)]
+
+    def _past_points(self, kind, years):
+        limit = _years_ago(years)
+        with self._past_lock:
+            base = self.visible_points()
+            if self._past[0] is not base:
+                self._past = (base, OrderedDict(), OrderedDict())
+            _, cache, tiles = self._past
+            if (kind, limit) not in cache:
+                # sans date, impossible de dire qu'on n'y est pas repassé : comptée comme récente
+                recent = (base.year == 0) | (base.year.astype(np.int64) * 1000 + base.day >= limit)
+                cache[kind, limit] = base.subset(recent) if kind == "recent" \
+                    else Points(*novelty.new_paths(base.seg, base.lat, base.lon, ~recent))
+                while len(cache) > 6:
+                    cache.popitem(last=False)
+            cache.move_to_end((kind, limit))
+            return cache[kind, limit], limit, tiles
+
+    def recent_points(self, years) -> Points:
+        """Traces des `years` dernières années."""
+        return self._past_points("recent", years)[0]
+
+    def forgotten_tile(self, years, z, x, y, scale=1):
+        """PNG des chemins où l'on n'est pas repassé depuis `years` ans, None si la tuile est vide.
+        Calculée à la demande : la limite avance d'un jour à l'autre."""
+        if not self.params.min_zoom <= z <= self.params.max_zoom:
+            return None
+        pts, limit, tiles = self._past_points("forgotten", years)
+        key = (limit, z, x, y, scale)
+        with self._past_lock:
+            if key in tiles:
+                tiles.move_to_end(key)
+                return tiles[key]
+        png = None
+        if len(pts):
+            params = self.params.scaled(scale) if scale > 1 else self.params
+            with self._hd_slots:
+                img = self._draw_tile(pts, params, z, x, y, self._past_selection.get(pts, None, pts, params, z, x, y))
+            if img is not None:
+                buf = io.BytesIO()
+                _save_png(img, buf, compress_level=1)
+                png = buf.getvalue()
+        with self._past_lock:
+            tiles[key] = png
+            while len(tiles) > 400:
+                tiles.popitem(last=False)
+        return png
+
+    def passes(self, lat, lon, radius_m) -> dict:
+        """Activités passant à moins de radius_m d'un point : combien, quand, quels sports. Rien
+        dans une zone masquée, comme si aucune trace n'y existait."""
+        pts = self.pts
+        kx, ky = 111_320 * math.cos(math.radians(lat)), 111_130
+        nothing = {"count": 0, "first": None, "last": None, "years": [], "sports": {}}
+        for z_lat, z_lon, z_radius in (z["hidden"] for z in self.zones):
+            if math.hypot((lon - z_lon) * kx, (lat - z_lat) * ky) < z_radius:
+                return nothing
+        dx, dy = radius_m / kx, radius_m / ky
+        idx = self._select(pts, _indices(len(pts)), lon - dx, lat - dy, lon + dx, lat + dy)
+        if not len(idx):
+            return nothing
+        x, y = (pts.lon[idx] / COORD_SCALE - lon) * kx, (pts.lat[idx] / COORD_SCALE - lat) * ky
+        seg, near = pts.seg[idx], np.hypot(x, y) <= radius_m
+        if len(idx) > 1:  # distance au tronçon, pas seulement à ses points : ils sont parfois espacés
+            linked = (np.diff(idx) == 1) & (seg[1:] == seg[:-1])
+            ux, uy = np.diff(x), np.diff(y)
+            t = np.clip(-(x[:-1] * ux + y[:-1] * uy) / np.maximum(ux ** 2 + uy ** 2, 1e-9), 0, 1)
+            near[:-1] |= linked & (np.hypot(x[:-1] + t * ux, y[:-1] + t * uy) <= radius_m)
+        found, first = np.unique(seg[near], return_index=True)
+        if not len(found):
+            return nothing
+        # une activité en pause donne plusieurs segments : on compte les fichiers
+        files = {}
+        for i in range(0, len(found), 900):
+            part = [int(v) for v in found[i:i + 900]]
+            files.update(self._read(f"SELECT seg_id, path FROM segments WHERE seg_id IN ({','.join('?' * len(part))})", part))
+        names, seen = {code: name for name, code in SPORTS.items()}, {}
+        for s, at in zip(found.tolist(), idx[near][first].tolist()):
+            seen.setdefault(files.get(s, s), (int(pts.year[at]), int(pts.day[at]), names.get(int(pts.sport[at]), "")))
+        dated = sorted((y, d) for y, d, _ in seen.values() if y and d)
+        sports = Counter(s for *_, s in seen.values() if s)
+
+        def iso(when):
+            return (datetime(when[0], 1, 1) + timedelta(days=when[1] - 1)).date().isoformat()
+        return {"count": len(seen), "first": iso(dated[0]) if dated else None, "last": iso(dated[-1]) if dated else None,
+                "years": sorted(Counter(y for y, _ in dated).items()), "sports": dict(sports.most_common())}
 
     def timeline(self, year) -> dict:
         """Traces d'une année dans l'ordre des jours, pour l'animation de la carte. Tirées des

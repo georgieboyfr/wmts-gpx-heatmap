@@ -1,16 +1,17 @@
 "use strict";
 
-// Parcours en forme de dessin : départ sur la carte, forme (modèle ou main levée), distance ;
+// Parcours proposés : boucle découverte (le plus de chemins jamais pris), ou parcours en forme de
+// dessin : départ sur la carte, forme (modèle ou main levée), distance ;
 // le serveur cherche les boucles réelles qui la dessinent le mieux (voir gpsart.py).
 
-const ROUTE_COLOR = "#ff2e63";
+const ROUTE_COLOR = "#ff2e63", KNOWN_COLOR = "#8a94a6";
 
-function createRoutes(map, { base, T, config, message, changed }) {
+function createRoutes(map, { base, T, config, forgotten, message, changed }) {
   const el = (id) => document.getElementById(id);
   const routes = { active: false };
   if (!config) return routes;
   const R = T.routes;
-  let shape = Object.keys(config.shapes)[0], strokes = [], closed = { draw: true, text: false }, job = null, poll = 0, result = null;
+  let mode = "discover", since = 0, shape = Object.keys(config.shapes)[0], strokes = [], closed = { draw: true, text: false }, job = null, poll = 0, result = null;
   let marker = null, arrival = null, line = null, outline = null;
 
   // ---------- formulaire ----------
@@ -23,6 +24,8 @@ function createRoutes(map, { base, T, config, message, changed }) {
   el("route-km").max = config.km[1];
   el("route-km").value = 10;
   config.prefer.forEach((p) => el("route-prefer").append(new Option(R.prefer[p], p)));
+
+  el("route-since").append(new Option(R.never, ""), ...forgotten.map((n) => new Option(R.since(n), n)));
 
   const icon = (points) => `<svg viewBox="-1.2 -1.2 2.4 2.4" aria-hidden="true"><path d="M${points.map(([x, y]) => `${x} ${-y}`).join("L")}Z"/></svg>`;
   const pencil = [[-1, -1], [-.85, -.45], [.55, .95], [.95, .55], [-.45, -.85]];
@@ -39,11 +42,13 @@ function createRoutes(map, { base, T, config, message, changed }) {
   }
 
   // texte et main levée : la forme n'est pas forcément une boucle
+  const discover = () => mode === "discover";
   const free = () => shape === "draw" || shape === "text";
   const loop = () => !free() || closed[shape];
   const typed = () => [...el("route-text").value.replace(/<3/g, "♥").replace(/\s|\ufe0f/g, "")];
 
   function ready() {
+    if (discover()) return true;
     if (shape === "text") return typed().length >= 1 && typed().length <= config.chars;
     return shape !== "draw" || strokes.flat().length > 2;
   }
@@ -53,14 +58,18 @@ function createRoutes(map, { base, T, config, message, changed }) {
     el("route-setup").hidden = running || !!result;
     el("route-busy").hidden = !running;
     el("route-results").hidden = running || !result;
+    for (const b of el("route-modes").children) b.setAttribute("aria-pressed", b.dataset.mode === mode);
+    el("route-intro").hidden = !discover();
+    el("route-since-row").hidden = !discover() || !forgotten.length;
+    el("route-shapes").hidden = el("route-prefer-row").hidden = discover();
     for (const b of el("route-shapes").children) b.setAttribute("aria-pressed", b.dataset.shape === shape);
-    el("route-pad-box").hidden = shape !== "draw";
-    el("route-text-box").hidden = shape !== "text";
-    el("route-ends").hidden = !free();
+    el("route-pad-box").hidden = discover() || shape !== "draw";
+    el("route-text-box").hidden = discover() || shape !== "text";
+    el("route-ends").hidden = discover() || !free();
     for (const b of el("route-ends").children) b.setAttribute("aria-pressed", (b.dataset.closed === "1") === loop());
     el("route-text-hint").textContent = R.textHint(3 * Math.max(1, Math.min(config.chars, typed().length)));
     el("route-undo").disabled = el("route-clear").disabled = !strokes.length;
-    if (shape === "draw") drawPad();
+    if (!discover() && shape === "draw") drawPad();
     el("route-km-value").textContent = `${el("route-km").value} km`;
     el("route-search").disabled = !ready();
   }
@@ -201,9 +210,11 @@ function createRoutes(map, { base, T, config, message, changed }) {
   async function start() {
     const at = marker.getLatLng();
     const body = { lat: at.lat, lon: at.lng, km: Number(el("route-km").value), prefer: el("route-prefer").value, name: shape === "text" ? typed().join("").toUpperCase() : R.shapes[shape === "draw" ? "drawing" : shape], closed: loop() };
-    if (shape === "draw") body.drawing = smoothed().map(([x, y]) => [x, -y]);
+    if (discover()) Object.assign(body, { discover: true, name: R.discoverName, since: Number(el("route-since").value) || null });
+    else if (shape === "draw") body.drawing = smoothed().map(([x, y]) => [x, -y]);
     else if (shape === "text") body.text = typed().join("");
     else body.shape = shape;
+    since = discover() ? Number(el("route-since").value) : 0;
     note("");
     clearRoute();
     try {
@@ -263,7 +274,7 @@ function createRoutes(map, { base, T, config, message, changed }) {
       const b = document.createElement("button");
       b.type = "button";
       b.className = "choice";
-      b.textContent = `${number(r.km, 1)} km`;
+      b.textContent = `${number(r.km, 1)} km${done.kind === "discover" ? ` · ${Math.round((100 * r.fresh_km) / r.km)} %` : ""}`;
       b.setAttribute("aria-label", `${i + 1} : ${b.textContent}`);
       b.addEventListener("click", () => pick(i));
       return b;
@@ -276,15 +287,20 @@ function createRoutes(map, { base, T, config, message, changed }) {
     const r = result.routes[i];
     [...el("route-list").children].forEach((b, k) => b.setAttribute("aria-pressed", k === i));
     clearLines();
-    outline = L.polyline(r.outline, { color: "#7b8aa0", weight: 2, dashArray: "4 6", interactive: false }).addTo(map);
+    const found = result.kind === "discover";
+    if (!found) outline = L.polyline(r.outline, { color: "#7b8aa0", weight: 2, dashArray: "4 6", interactive: false }).addTo(map);
     line = L.layerGroup([
       L.polyline(r.path, { color: "#fff", weight: 8, opacity: 0.85, interactive: false }),
-      L.polyline(r.path, { color: ROUTE_COLOR, weight: 5, interactive: false }),
+      ...(found ? r.parts.map(([fresh, a, b]) => L.polyline(r.path.slice(a, b + 1), { color: fresh ? ROUTE_COLOR : KNOWN_COLOR, weight: 5, interactive: false }))
+        : [L.polyline(r.path, { color: ROUTE_COLOR, weight: 5, interactive: false })]),
     ]).addTo(map);
     if (!result.closed) arrival = L.marker(r.path[r.path.length - 1], { title: R.arrival, interactive: false, icon: L.divIcon({ className: "route-arrival", iconSize: [22, 22] }) }).addTo(map);
-    el("route-detail").textContent = R.gap(r.gap) + (result.closed ? "" : ` · ${R.finish(number(r.back / 1000, 1))}`) + (result.prefer === "unseen" ? ` · ${R.liked.unseen(Math.round(r.liked * 100))}` : "");
+    el("route-legend").hidden = !found;
+    el("route-legend").querySelector("[data-t=legendNew]").textContent = since ? R.legendForgotten : R.legendNew;
+    el("route-legend").querySelector("[data-t=legendKnown]").textContent = since ? R.legendRecent : R.legendKnown;
+    el("route-detail").textContent = found ? (since ? R.freshSince : R.fresh)(number(r.fresh_km, 1), Math.round((100 * r.fresh_km) / r.km)) : R.gap(r.gap) + (result.closed ? "" : ` · ${R.finish(number(r.back / 1000, 1))}`) + (result.prefer === "unseen" ? ` · ${R.liked.unseen(Math.round(r.liked * 100))}` : "");
     el("route-gpx").href = `${base}/map/routes/${result.id}/${i + 1}.gpx`;
-    map.fitBounds(L.latLngBounds(r.path).extend(L.latLngBounds(r.outline)), { paddingTopLeft: [24, 24], paddingBottomRight: [24, el("route").offsetHeight + 36] });
+    map.fitBounds(L.latLngBounds(r.path).extend(L.latLngBounds(r.outline || r.path)), { paddingTopLeft: [24, 24], paddingBottomRight: [24, el("route").offsetHeight + 36] });
   }
 
   function clearLines() {
@@ -303,6 +319,7 @@ function createRoutes(map, { base, T, config, message, changed }) {
     if (!marker) setStart(visibleCenter());
     else marker.addTo(map);
     message("");
+    map.closePopup();
     changed();
   }
   function close() {
@@ -316,6 +333,7 @@ function createRoutes(map, { base, T, config, message, changed }) {
   }
   el("route-open").addEventListener("click", open);
   el("route-close").addEventListener("click", close);
+  for (const b of el("route-modes").children) b.addEventListener("click", () => { mode = b.dataset.mode; note(""); render(); });
   el("route-km").addEventListener("input", render);
   el("route-search").addEventListener("click", start);
   el("route-cancel").addEventListener("click", () => { stop(); render(); });

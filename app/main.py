@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
 
 import mercantile
-from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
@@ -558,6 +558,24 @@ def _strava_tile(z, x, y, least=None):
 
 
 # déclarées avant les routes /tiles/{layer}/..., qui les captureraient
+def _forgotten(years, z, x, y, scale):
+    if years not in heatmap.FORGOTTEN_YEARS or x >= 2 ** z or y >= 2 ** z:
+        raise HTTPException(404, "Tuile inconnue")
+    content = engine.forgotten_tile(years, z, x, y, scale)
+    return Response(transparent_png() if content is None else content, media_type="image/png", headers=tile_headers())
+
+
+@app.get("/tiles/forgotten-{years:int}/{z:int}/{x:int}/{y:int}@2x.png")
+def forgotten_hd_tile(years: int, z: int, x: int, y: int):
+    return _forgotten(years, z, x, y, 2)
+
+
+@app.get("/tiles/forgotten-{years:int}/{z:int}/{x:int}/{y:int}.png")
+def forgotten_tile(years: int, z: int, x: int, y: int):
+    """Ses chemins où l'on n'est pas repassé depuis `years` ans."""
+    return _forgotten(years, z, x, y, 1)
+
+
 @app.get(f"/tiles/{strava.LAYER}/{{z:int}}/{{x:int}}/{{y:int}}.png")
 def strava_tile(z: int, x: int, y: int):
     """Heatmap globale Strava, relayée depuis l'adresse réglée dans l'admin."""
@@ -607,6 +625,12 @@ def map_page():
         "X-Robots-Tag": "noindex"})
 
 
+@app.get("/map/passes")
+def map_passes(lat: float = Query(ge=-90, le=90), lon: float = Query(ge=-180, le=180), radius: float = Query(default=20, ge=5, le=150)):
+    """Historique d'un endroit : nombre d'activités qui y passent, première et dernière."""
+    return Response(json.dumps(engine.passes(lat, lon, radius)), media_type="application/json", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/map/timeline/{year:int}.json")
 def map_timeline(year: int, request: Request):
     """Traces d'une année, pour l'animer sur la carte."""
@@ -624,6 +648,7 @@ def map_timeline(year: int, request: Request):
 def map_info():
     return {"title": TITLE, "zoom": [engine.params.min_zoom, engine.params.max_zoom],
             "bounds": engine.data_bounds(), "home": engine.home(), "groups": sports.GROUPS,
+            "forgotten": engine.forgotten_years(),
             "strava": [{"id": strava.LAYER, "zoom": strava_zoom()}, {"id": strava.UNSEEN_LAYER, "zoom": strava_zoom(True)},
                        {"id": strava.QUIET_LAYER, "zoom": strava_zoom(True)}]
             if strava_relay.enabled else [],
@@ -644,6 +669,8 @@ class RouteBody(BaseModel):
     lat: float = Field(ge=-75, le=75)
     lon: float = Field(ge=-180, le=180)
     km: float = Field(ge=gpsart.KM[0], le=gpsart.KM[1])
+    discover: bool = False  # boucle passant par le plus de chemins nouveaux, sans dessin
+    since: Literal[1, 2, 3, 5] | None = None  # découverte : un chemin pas repris depuis tant d'années compte comme nouveau
     shape: str | None = None
     text: str | None = Field(default=None, max_length=20)
     drawing: List[List[float]] | None = Field(default=None, max_length=2000)
@@ -656,6 +683,11 @@ class RouteBody(BaseModel):
 def start_route_search(body: RouteBody):
     if not routes_enabled():
         raise HTTPException(404, "Dessin de parcours désactivé")
+    common = dict(lat=body.lat, lon=body.lon, km=body.km, points=engine.visible_points(), relay=strava_relay)
+    if body.discover:
+        if body.since:
+            common["points"] = engine.recent_points(body.since)
+        return _started(route_finder.submit(body.name.strip() or "Découverte", find=gpsart.find_loops, **common))
     try:
         closed, retraced, rotation = body.closed or bool(body.shape), 0.0, gpsart.ROTATION
         if body.shape:
@@ -667,9 +699,12 @@ def start_route_search(body: RouteBody):
             shape = gpsart.from_drawing(body.drawing or [], closed)
     except (KeyError, ValueError) as e:
         raise HTTPException(400, str(e))
-    job = route_finder.submit(body.name.strip() or "GPS art", lat=body.lat, lon=body.lon, km=body.km, shape=shape, closed=closed,
-                              retraced=retraced, rotation=rotation,
-                              prefer=body.prefer, points=engine.visible_points(), relay=strava_relay)
+    job = route_finder.submit(body.name.strip() or "GPS art", shape=shape, closed=closed, retraced=retraced, rotation=rotation,
+                              prefer=body.prefer, **common)
+    return _started(job)
+
+
+def _started(job):
     if job is None:
         raise HTTPException(409, "Une recherche est déjà en cours")
     return job.to_dict()

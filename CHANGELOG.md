@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.2 — 2027-01-01
+
+### Fixes
+- **Explore › Streets**: a street counts as taken only when a track runs along it. Short blocks between two streets you know used to count without your ever going there, so the percentage of a town drops a little.
+- Cemetery paths are no longer streets or trails to discover.
+
 ## 1.7.1 — 2027-01-01
 
 ### Fixes

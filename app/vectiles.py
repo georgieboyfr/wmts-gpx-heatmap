@@ -22,8 +22,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
+from PIL import Image, ImageDraw
 
-from .osm import USER_AGENT, AreaTooLarge, OsmError, nature, penalty
+from .osm import MINOR, USER_AGENT, AreaTooLarge, OsmError, nature, penalty
 
 log = logging.getLogger("osm")
 
@@ -39,7 +40,7 @@ LIMIT_S = 120  # au-delà, mieux vaut dire que le service ne répond pas
 SOURCE_AGE_S = 12 * 3600  # l'adresse des tuiles change à chaque mise à jour des données
 MAX_AGE_S = 180 * 86400
 KEEP_TILES = 1500
-FORMAT = 2
+FORMAT = 3
 TOUCH = 2.5  # unités de tuile (~1 m) : tolérance pour reconnaître un carrefour
 LEVELS = {"bridge": 1, "tunnel": 2}
 KINDS = {"minor": "residential", "pier": "footway"}
@@ -146,10 +147,34 @@ def _plain(content):
     return gzip.decompress(content) if content[:2] == b"\x1f\x8b" else content
 
 
+def _cemeteries(layer, extent):
+    """Cimetières d'une tuile : masque de 1024 pixels de côté, None s'il n'y en a pas."""
+    keys, values, features = [], [], []
+    for k, v in _fields(layer):
+        if k == 2:
+            features.append(v)
+        elif k == 3:
+            keys.append(bytes(v).decode("utf-8", "replace"))
+        elif k == 4:
+            values.append(_value(v))
+    mask = None
+    for feature in features:
+        f = dict(_fields(feature))
+        pairs = _packed(f.get(2, b"")).tolist()
+        if f.get(3) != 3 or 4 not in f or {keys[a]: values[b] for a, b in zip(pairs[::2], pairs[1::2])}.get("class") != "cemetery":
+            continue
+        mask = mask or Image.new("1", (1024, 1024))
+        for ring in _lines(f[4], True):
+            x, y = ring.T
+            hole = (x[:-1] * y[1:] - x[1:] * y[:-1]).sum() < 0
+            ImageDraw.Draw(mask).polygon([tuple(p) for p in (ring * (1024 / extent)).tolist()], fill=0 if hole else 1)
+    return None if mask is None else np.asarray(mask)
+
+
 def parse(content, tx, ty):
     """Traits praticables d'une tuile, coupés à son bord : (segments, niveau, bouts, gêne, nature)."""
     content = _plain(content)
-    parts, levels, ends, weights, kinds = [], [], [], [], []
+    parts, levels, ends, weights, kinds, graves = [], [], [], [], [], None
     for number, layer in _fields(memoryview(content)):
         if number != 3:
             continue
@@ -157,7 +182,7 @@ def parse(content, tx, ty):
         for k, v in _fields(layer):
             if k == 1:
                 name = bytes(v).decode("utf-8", "replace")
-                if name != "transportation":
+                if name not in ("transportation", "landuse"):
                     break
             elif k == 2:
                 features.append(v)
@@ -167,6 +192,8 @@ def parse(content, tx, ty):
                 values.append(_value(v))
             elif k == 5:
                 extent = v
+        if name == "landuse":
+            graves = _cemeteries(layer, extent)
         if name != "transportation":
             continue
         for feature in features:
@@ -193,6 +220,9 @@ def parse(content, tx, ty):
     if not parts:
         return np.empty((0, 4)), np.empty(0, np.int8), np.empty(0, np.uint8), np.empty(0, np.float32), np.empty(0, np.uint8)
     seg, level, end, weight, kind = (np.concatenate(v) for v in (parts, levels, ends, weights, kinds))
+    if graves is not None:  # leurs allées ne sont ni des rues ni des chemins à découvrir
+        col, row = ((seg[:, :2] + seg[:, 2:]) / 2 * (1024 / EXTENT)).astype(int).clip(0, 1023).T
+        kind = np.where(graves[row, col], MINOR, kind).astype(np.uint8)
     # les tuiles débordent un peu les unes sur les autres : chacune s'arrête à son bord
     d = seg[:, 2:] - seg[:, :2]
     t0, t1 = np.zeros(len(seg)), np.ones(len(seg))

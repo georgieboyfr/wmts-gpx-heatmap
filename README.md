@@ -60,7 +60,7 @@ A ready-to-use image is published for Intel/AMD and ARM machines: **`ghcr.io/geo
 ```yaml
 services:
   wmts-gpx-heatmap:
-    image: ghcr.io/georgieboyfr/wmts-gpx-heatmap:1.7.1
+    image: ghcr.io/georgieboyfr/wmts-gpx-heatmap:1.7.2
     container_name: wmts-gpx-heatmap
     restart: unless-stopped
     user: "1000:1000"                    # owner of the data folders (`id` on the host; often 1026:100 on Synology)
@@ -188,7 +188,7 @@ On `/map`, **Create a route** has two modes. *Discovery* returns loops through a
 
 ### Explore
 
-- **Streets**: for the town at the center of the map, the share of streets and trails already taken, year by year, and those left. Sidewalks, cycle tracks and service ways are not counted. A section counts when a track runs within about 20 m of three quarters of it. Town limits come from the French [API Géo](https://geo.api.gouv.fr), so this works in France only.
+- **Streets**: for the town at the center of the map, the share of streets and trails already taken, year by year, and those left. Sidewalks, cycle tracks, service ways and cemetery paths are not counted; running on the sidewalk counts for its street. A section counts when a track runs along three quarters of it, within about 20 m: crossing it is not enough. Town limits come from the French [API Géo](https://geo.api.gouv.fr), so this works in France only.
 - **Squares**: zoom 14 map squares (about 1.7 km) you went through, the largest full square and the largest cluster.
 - **Poster**: a year of tracks in A4 at 300 dpi (PNG), as wide as the map on screen. Hidden zones stay hidden.
 

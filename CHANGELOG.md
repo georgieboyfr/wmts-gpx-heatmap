@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.2 — 2027-01-01
+
+### Fixes
+- **Never been there** shows the same paths at every zoom. Zoomed out, your own tracks no longer hide nearby streets and lines are thicker; zoomed in, moderately popular streets no longer disappear.
+
 ## 1.5.1 — 2027-01-01
 
 ### Improvements

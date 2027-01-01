@@ -73,7 +73,7 @@ LAYER_CACHE_SIZE = 6  # sous-ensembles de points par couche gardés en mémoire
 HD_SCALE = 2
 HD_THREADS = 2  # rendus @2x simultanés : une carte en demande une dizaine d'un coup
 NEAR_MAX_PX = 60  # demi-largeur maximale du couloir autour des traces (near_tracks)
-NEAR_MIN_PX = 5  # et minimale : aux petits zooms, l'épaisseur du trait d'une autre heatmap
+NEAR_MIN_PX = 1.5  # et minimale, en pixels de la tuile rendue : deux cartes ne tombent pas au pixel près
 NEW_MARGIN_DEG = 0.002  # une trace peut changer le statut « nouveau » de ses abords (~50 m)
 DUP_START_S, DUP_DISTANCE_M, DUP_LENGTH = 30, 300, 0.05  # tolérances de détection des doublons
 # rendu en attente : couches concernées par une zone à recalculer, en plus de son année et son sport
@@ -1275,11 +1275,12 @@ class HeatmapEngine:
         if not len(pts):
             return None
         b = mercantile.bounds(x, y, z)
-        # Calcul en 256 px, bien assez fin pour un couloir de plusieurs pixels : les traces sont
-        # dessinées d'un trait fin, puis élargies toutes ensemble. Un trait large par trace
-        # coûterait bien plus cher, une sortie GPS ayant un point tous les un ou deux pixels.
+        # Les traces sont dessinées d'un trait fin, puis élargies toutes ensemble. Un trait large
+        # par trace coûterait bien plus cher, une sortie GPS ayant un point tous les un ou deux
+        # pixels. 256 px suffisent, sauf pour un couloir de quelques pixels (petits zooms).
         m_per_px = 40075016.686 * math.cos(math.radians((b.north + b.south) / 2)) / (2 ** z * TILE_SIZE)
-        half = min(max(radius_m / m_per_px, NEAR_MIN_PX / 2), NEAR_MAX_PX)
+        half = min(max(radius_m / m_per_px, NEAR_MIN_PX / scale), NEAR_MAX_PX)
+        fine = scale if half < 6 else 1
         # marge fixe, pour que les sélections de points servent à tous les zooms
         pad = NEAR_MAX_PX + 2
         params = replace(self.params, scale=1, pad=pad)
@@ -1287,22 +1288,22 @@ class HeatmapEngine:
         if not len(idx):
             return None
         px, py = self._lonlat_to_pixel(pts.lon[idx] / COORD_SCALE, pts.lat[idx] / COORD_SCALE, z)
-        xy = np.round(np.c_[px - (x * TILE_SIZE - pad), py - (y * TILE_SIZE - pad)]).astype(np.int32)
+        xy = np.round(np.c_[px - (x * TILE_SIZE - pad), py - (y * TILE_SIZE - pad)] * fine).astype(np.int32)
         cut = (np.diff(idx) != 1) | (np.diff(pts.seg[idx]) != 0)
         # points confondus au pixel près : inutiles, sauf aux bouts de chaque portion
         keep = np.r_[True, cut | (np.diff(xy, axis=0) != 0).any(axis=1)]
         part = np.cumsum(np.r_[0, cut])[keep]
         xy = xy[keep]
-        lines = Image.new("L", (TILE_SIZE + 2 * pad,) * 2, 255)
+        lines = Image.new("L", ((TILE_SIZE + 2 * pad) * fine,) * 2, 255)
         draw = ImageDraw.Draw(lines)
         for run in np.split(xy, np.flatnonzero(np.diff(part)) + 1):
             if len(run) == 1:
                 draw.point(run.ravel().tolist(), fill=0)
             else:
                 draw.line(run.ravel().tolist(), fill=0)
-        near = ndimage.distance_transform_edt(np.asarray(lines)) <= half
-        near = near[pad:pad + TILE_SIZE, pad:pad + TILE_SIZE]
-        return near.repeat(scale, axis=0).repeat(scale, axis=1) if near.any() else None
+        near = ndimage.distance_transform_edt(np.asarray(lines)) <= half * fine
+        near = near[pad * fine:(pad + TILE_SIZE) * fine, pad * fine:(pad + TILE_SIZE) * fine]
+        return near.repeat(scale // fine, axis=0).repeat(scale // fine, axis=1) if near.any() else None
 
     def hd_tile(self, z, x, y, key=None):
         """Fichier de la tuile @2x (512 px), calculée à la première demande puis gardée. Elle

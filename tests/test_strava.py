@@ -33,7 +33,8 @@ def proxy():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             self.server.seen.append(self.path)
-            status, kind, body = self.server.answer
+            z = self.path.split("?")[0].split("/")[-3]
+            status, kind, body = self.server.by_zoom.get(z, self.server.answer)
             self.send_response(status)
             self.send_header("Content-Type", kind)
             self.end_headers()
@@ -42,6 +43,7 @@ def proxy():
         def log_message(self, *args):
             pass
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.by_zoom = {}  # réponses propres à un zoom
     server.seen, server.answer = [], (200, "image/png", png(heat_tile()))
     server.url = f"http://127.0.0.1:{server.server_port}"
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -117,16 +119,22 @@ def test_map_token_protects_strava_tiles(main, client, proxy):  # noqa: F811
 def test_unseen_keeps_popular_paths_away_from_own_tracks(main, client, proxy, tmp_path, size):  # noqa: F811
     proxy.answer = (200, "image/png", png(heat_tile(size)))
     save(client, proxy.url)
+    # vue d'ensemble : seul le chemin du milieu de la tuile (2e ou 3e ligne sur 4) y est fréquenté
     t = mercantile.tile(2.0, 48.85, 14)
     b = mercantile.bounds(t)
     ul = mercantile.xy_bounds(t)
     lat = mercantile.lnglat(*[(ul.left + ul.right) / 2, (ul.top + ul.bottom) / 2]).lat
+    whole = np.zeros((size, size, 4), dtype=np.uint8)
+    line = (t.y % 4) * size // 4 + size // 8
+    whole[line - 2:line + 2] = (255, 220, 120, 255)
+    proxy.by_zoom["12"] = (200, "image/png", png(whole))
     half = (b.west + b.east) / 2
     # ses traces : le chemin du milieu, sur la moitié gauche seulement, à ~10 m près
     main.engine.bulk_ingest([write_gpx(tmp_path / "gpx" / "a.gpx", [(lat + 0.0001, b.west - 0.01), (lat + 0.0001, half)])])
     r = client.get(f"/tiles/strava-unseen/14/{t.x}/{t.y}.png")
     assert r.status_code == 200 and "max-age=300" in r.headers["cache-control"]
     alpha = np.asarray(Image.open(io.BytesIO(r.content)))[..., 3]
+    assert np.asarray(Image.open(io.BytesIO(r.content)))[size // 2, -1, :3].tolist() == [255, 220, 120]  # couleur de la vue d'ensemble
     row = alpha[size // 2]
     assert not row[:size // 2].any()
     assert row[size // 2 + size // 16:].all()
@@ -137,8 +145,73 @@ def test_unseen_keeps_popular_paths_away_from_own_tracks(main, client, proxy, tm
 
 def test_unseen_drops_crumbs_but_not_at_edges():
     a = np.zeros((512, 512, 4), dtype=np.uint8)
-    a[100:104, 100:104] = a[300:302, 0:4] = 255
+    a[100:102, 100:103] = a[300:302, 0:4] = 255
     out = np.asarray(Image.open(io.BytesIO(strava.unseen(png(a), lambda scale: None))))
     assert not out[90:110, 90:110].any() and out[300, 0].all()
     with pytest.raises(strava.StravaError):
         strava.unseen(b"nope", lambda scale: None)
+
+
+def test_unseen_from_afar_keeps_neighbouring_streets(main, client, proxy, tmp_path):  # noqa: F811
+    # à 60 m de ses traces : inconnu, même là où une rue n'est qu'à quelques pixels de la suivante
+    save(client, proxy.url)
+    t = mercantile.tile(2.0, 48.85, 12)
+    b, ul = mercantile.bounds(t), mercantile.xy_bounds(t)
+    lat = mercantile.lnglat((ul.left + ul.right) / 2, (ul.top + ul.bottom) / 2).lat
+    main.engine.bulk_ingest([write_gpx(tmp_path / "gpx" / "a.gpx", [(lat - 60 / 111130, b.west - 0.01), (lat - 60 / 111130, b.east + 0.01)])])
+    r = client.get(f"/tiles/strava-unseen/12/{t.x}/{t.y}.png")
+    alpha = np.asarray(Image.open(io.BytesIO(r.content)))[..., 3]
+    assert alpha[256].all() and not alpha[128].any()
+
+
+def test_moderate_street_stays_visible_up_close():
+    # Strava l'assombrit en zoomant : c'est la vue d'ensemble qui dit qu'elle est fréquentée
+    near = np.zeros((512, 512, 4), dtype=np.uint8)
+    near[254:258] = near[100:104] = (110, 50, 80, 220)
+    far = np.zeros((512, 512, 4), dtype=np.uint8)
+    far[64:66] = (240, 130, 40, 255)  # milieu de la première ligne de cases
+    out = np.asarray(Image.open(io.BytesIO(strava.unseen_detail(png(near), lambda scale: None, png(far), 1, 0, 4))))
+    assert out[256, :, 3].all() and not out[100:104, :, 3].any()
+    assert not np.asarray(Image.open(io.BytesIO(strava.unseen(png(near), lambda scale: None)))).any()
+
+
+def test_same_tile_is_fetched_once(proxy, monkeypatch):
+    relay, calls = StravaRelay(proxy.url), []
+    fetch = relay._fetch
+
+    def slow(url):
+        calls.append(url)
+        threading.Event().wait(0.2)
+        return fetch(url)
+    monkeypatch.setattr(relay, "_fetch", slow)
+    threads = [threading.Thread(target=relay.tile, args=(12, 1, 1)) for _ in range(6)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert len(calls) == 1 and not relay._fetching
+
+
+def test_waiting_requests_share_a_failure(proxy, monkeypatch):
+    relay, calls, errors = StravaRelay(proxy.url), [], []
+
+    def down(url):
+        calls.append(url)
+        threading.Event().wait(0.3)
+        raise strava.StravaError("délai dépassé")
+    monkeypatch.setattr(relay, "_fetch", down)
+
+    def ask():
+        try:
+            relay.tile(12, 1, 1)
+        except strava.StravaError as e:
+            errors.append(str(e))
+    threads = [threading.Thread(target=ask) for _ in range(6)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert len(calls) == 1 and errors == ["délai dépassé"] * 6
+    with pytest.raises(strava.StravaError):  # une nouvelle demande réessaie
+        relay.tile(12, 1, 1)
+    assert len(calls) == 2

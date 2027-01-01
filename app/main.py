@@ -537,8 +537,15 @@ def _strava_tile(z, x, y, unseen):
     try:
         tile = strava_relay.tile(z, x, y)
         if tile and unseen:
-            tile = strava.unseen(tile[0], lambda scale: engine.near_tracks(
-                z, x, y, scale, strava.UNSEEN_RADIUS_M)), "image/png"
+            def known(scale):
+                return engine.near_tracks(z, x, y, scale, strava.UNSEEN_RADIUS_M)
+            up = z - strava.REF_ZOOM
+            try:
+                overview = strava_relay.tile(strava.REF_ZOOM, x >> up, y >> up) if up > 0 else None
+            except strava.StravaError:
+                overview = None  # à défaut, on juge sur la tuile seule
+            tile = (strava.unseen_detail(tile[0], known, overview[0], x % 2 ** up, y % 2 ** up, 2 ** up) if overview
+                    else strava.unseen(tile[0], known)), "image/png"
     except strava.StravaError:
         return Response("Heatmap Strava injoignable", status_code=502, headers={"Cache-Control": "no-store"})
     if tile is None:

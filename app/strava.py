@@ -26,6 +26,7 @@ log = logging.getLogger("strava")
 LAYER = "strava"
 UNSEEN_LAYER = "strava-unseen"
 ZOOM = (3, 15)
+REF_ZOOM = 12  # zoom où l'on juge si un chemin est fréquenté (voir unseen_detail)
 # adresse réduite à un hôte : chemins de strava-heatmap-proxy. Chez Strava, « run » regroupe
 # course, trail, marche et randonnée (sport_Run : la course seule)
 DEFAULT_PATH = "/identified/globalheat/run/hot/{z}/{x}/{y}.png?v=19"
@@ -70,6 +71,7 @@ class StravaRelay:
         self._lock = threading.Lock()
         self._cache = OrderedDict()  # {adresse: (échéance, contenu, type)}
         self._last_log = None
+        self._fetching = {}  # {adresse: verrou} : une seule demande à la fois par tuile
         self.url = normalize_url(url)
 
     @property
@@ -84,6 +86,28 @@ class StravaRelay:
             if hit and hit[0] > time.monotonic():
                 self._cache.move_to_end(url)
                 return hit[1:]
+            turn, waiting, failed = self._fetching.get(url, (threading.Lock(), 0, []))
+            self._fetching[url] = (turn, waiting + 1, failed)
+        try:
+            with turn:
+                with self._lock:
+                    hit = self._cache.get(url)
+                if hit and hit[0] > time.monotonic():
+                    return hit[1:]
+                if failed:  # ceux qui attendaient n'ont pas à subir le même délai chacun à leur tour
+                    raise StravaError(failed[0])
+                try:
+                    return self._fetch_and_keep(url)
+                except StravaError as e:
+                    failed.append(str(e))
+                    raise
+        finally:
+            with self._lock:
+                turn, waiting, failed = self._fetching.pop(url)
+                if waiting > 1:
+                    self._fetching[url] = (turn, waiting - 1, failed)
+
+    def _fetch_and_keep(self, url):
         found = self._fetch(url)
         if found:
             with self._lock:
@@ -118,9 +142,7 @@ class StravaRelay:
         raise StravaError(reason)
 
 
-def unseen(content: bytes, known_mask) -> bytes:
-    """PNG de la tuile réduite aux chemins fréquentés jamais parcourus. `known_mask(échelle)`
-    rend les pixels proches de ses propres traces (ou None) ; échelle 2 = tuile de 512 px."""
+def _rgba(content):
     try:
         tile = np.array(Image.open(io.BytesIO(content)).convert("RGBA"))
     except Exception as e:
@@ -128,22 +150,90 @@ def unseen(content: bytes, known_mask) -> bytes:
     scale = max(tile.shape[0] // 256, 1)
     if tile.shape[:2] != (256 * scale, 256 * scale) or scale > 4:
         raise StravaError(f"taille de tuile inattendue ({tile.shape[1]}×{tile.shape[0]})")
-    # les palettes de Strava vont du sombre au clair : l'éclat donne la fréquentation
-    heat = tile[..., :3].max(axis=2) / 255.0 * (tile[..., 3] / 255.0)
-    keep = heat >= MIN_HEAT
-    known = known_mask(scale)
-    if known is not None:
-        keep &= ~known
+    return tile, scale
+
+
+def _heat(tile):
+    """Fréquentation de 0 à 1 : les palettes de Strava vont du sombre au clair."""
+    return tile[..., :3].max(axis=2) / 255.0 * (tile[..., 3] / 255.0)
+
+
+def _without_crumbs(keep, smallest):
     labels, count = ndimage.label(keep, structure=np.ones((3, 3)))
-    if count:
-        sizes = np.bincount(labels.ravel())
-        # un morceau coupé par le bord continue sur la tuile voisine : toujours gardé
-        edge = np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))
-        big = sizes >= MIN_PIXELS * scale * scale / 4
-        big[edge] = True
-        big[0] = False
-        keep = big[labels]
-    tile[~keep] = 0
+    if not count:
+        return keep
+    big = np.bincount(labels.ravel()) >= smallest
+    # un morceau coupé par le bord continue sur la tuile voisine : toujours gardé
+    big[np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))] = True
+    big[0] = False
+    return big[labels]
+
+
+def _png(tile):
     out = io.BytesIO()
     Image.fromarray(tile).save(out, "PNG", compress_level=3)
     return out.getvalue()
+
+
+def unseen(content: bytes, known_mask) -> bytes:
+    """PNG de la tuile réduite aux chemins fréquentés jamais parcourus, jusqu'au zoom REF_ZOOM.
+    `known_mask(échelle)` rend les pixels proches de ses propres traces, ou None.
+
+    De loin, un chemin fréquenté est dessiné bien plus large que les 35 m qui décident s'il est
+    connu. On ne juge donc que son axe, puis tout le trait suit le sort de l'axe le plus proche."""
+    tile, scale = _rgba(content)
+    heat = _heat(tile)
+    hot = heat >= MIN_HEAT
+    axis = hot & (heat >= ndimage.maximum_filter(heat, size=3) - 0.04)
+    known = known_mask(scale)
+    fresh = axis if known is None else axis & ~known
+    fresh = _without_crumbs(fresh, 4 * scale)
+    if not fresh.any():
+        return _png(np.zeros_like(tile))
+    nearest = ndimage.distance_transform_edt(~axis, return_distances=False, return_indices=True)
+    keep = hot & fresh[tuple(nearest)]
+    # trait épaissi d'un pixel : un chemin d'un pixel de large se perd sur le fond de carte
+    gap, source = ndimage.distance_transform_edt(~fresh, return_indices=True)
+    keep |= gap <= 0.5 * scale
+    out = tile[tuple(source)]
+    out[..., 3] = 255
+    out[~keep] = 0
+    return _png(out)
+
+
+def unseen_detail(content: bytes, known_mask, overview: bytes, column: int, row: int, parts: int) -> bytes:
+    """Même chose au-delà de REF_ZOOM. `overview` est la tuile de REF_ZOOM qui contient celle-ci,
+    à la case (column, row) d'un découpage en parts × parts. Strava étale ses couleurs selon le
+    zoom : une même rue, orange de loin, devient sombre de près. La fréquentation et la couleur
+    sont donc lues dans la vue d'ensemble, et seul le tracé précis vient de la tuile."""
+    tile, scale = _rgba(content)
+    whole, _ = _rgba(overview)
+    size, step = tile.shape[0], whole.shape[0] // parts
+    # un peu plus large que la case, pour ne pas couper les chemins au bord
+    pad = 2
+    wide = np.pad(whole, ((pad, pad), (pad, pad), (0, 0)), mode="edge")
+    crop = wide[row * step:(row + 1) * step + 2 * pad, column * step:(column + 1) * step + 2 * pad]
+    hot = _without_crumbs(_heat(crop) >= MIN_HEAT, 10)  # bouts de rue juste au seuil
+    if not hot.any():
+        return _png(np.zeros_like(tile))
+    source = ndimage.distance_transform_edt(~hot, return_distances=False, return_indices=True)
+    color = crop[tuple(source)].copy()
+    color[..., 3] = ndimage.binary_dilation(hot) * 255
+
+    def enlarge(a, how):
+        ratio = size / step
+        edge = round(pad * ratio)
+        big = Image.fromarray(a).resize((round(a.shape[1] * ratio), round(a.shape[0] * ratio)), how)
+        return np.array(big)[edge:edge + size, edge:edge + size]
+    popular = enlarge(color[..., 3], Image.NEAREST) > 0
+    heat = _heat(tile)
+    # le trait d'une rue est ce qui ressort de son voisinage, quelle que soit sa couleur
+    line = (heat >= 0.12) & (heat >= 0.6 * ndimage.maximum_filter(heat, size=12 * scale + 1))
+    keep = line & popular
+    known = known_mask(scale)
+    if known is not None:
+        keep &= ~known
+    keep = _without_crumbs(keep, MIN_PIXELS * scale * scale / 4)
+    out = np.dstack([enlarge(color[..., :3], Image.BILINEAR), np.full((size, size), 255, dtype=np.uint8)])
+    out[~keep] = 0
+    return _png(out)

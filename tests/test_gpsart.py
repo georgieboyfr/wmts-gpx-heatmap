@@ -9,9 +9,10 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 import pytest
 
-from app import gpsart, lettering, osm
+from app import gpsart, lettering, osm, vectiles
 from app.jobs import NULL_PROGRESS, JobCancelled
 
+from .streets import FakeTiles, line, tile
 from .conftest import wait_until, write_gpx
 from .test_main import client, main  # noqa: F401
 
@@ -53,6 +54,13 @@ def overpass(monkeypatch):
     fake = FakeOverpass(grid())
     monkeypatch.setattr(osm.OsmPaths, "_fetch", staticmethod(fake))
     monkeypatch.setattr(osm, "RETRY_WAIT_S", 0)
+    return fake
+
+
+@pytest.fixture
+def tiles(monkeypatch):
+    fake = FakeTiles(grid())
+    monkeypatch.setattr(vectiles.VectorPaths, "_get", staticmethod(fake))
     return fake
 
 
@@ -117,7 +125,7 @@ def meters(path):
 def test_heart_on_a_grid(tmp_path, overpass):
     overpass.data = grid()
     job = gpsart.RouteJob("x")
-    found = gpsart.find_routes(osm.OsmPaths(tmp_path), LAT, LON, 6, gpsart.SHAPES["heart"], "none", None, None, 2, job, job.state)
+    found = gpsart.find_routes(osm.OsmPaths(tmp_path, ("http://one",)), LAT, LON, 6, gpsart.SHAPES["heart"], "none", None, None, 2, job, job.state)
     assert 3 <= len(found["routes"]) <= gpsart.MAX_ROUTES
     for r in found["routes"]:
         assert r["path"][0] == r["path"][-1] == pytest.approx([LAT, LON], abs=1e-4)
@@ -141,7 +149,7 @@ def test_cancelled_search(tmp_path, overpass):
     job = gpsart.RouteJob("x")
     threading.Timer(0.6, job.cancel).start()
     with pytest.raises(JobCancelled):
-        gpsart.find_routes(osm.OsmPaths(tmp_path), LAT, LON, 8, gpsart.SHAPES["star"], "none", None, None, 1, job, job.state)
+        gpsart.find_routes(osm.OsmPaths(tmp_path, ("http://one",)), LAT, LON, 8, gpsart.SHAPES["star"], "none", None, None, 1, job, job.state)
 
 
 def ask(client, prefix=f"/t/{TOKEN}", **body):  # noqa: F811
@@ -158,7 +166,7 @@ def finished(client, job_id):  # noqa: F811
     return state
 
 
-def test_api(main, client, overpass):  # noqa: F811
+def test_api(main, client, tiles):  # noqa: F811
     # sans jeton, la recherche reste fermée
     assert client.get("/map.json").json()["routes"] is None
     assert ask(client, "").status_code == 404
@@ -185,12 +193,12 @@ def test_api(main, client, overpass):  # noqa: F811
     # départ loin de tout chemin, puis serveur saturé
     far = ask(client, lat=LAT + 0.026).json()
     assert finished(client, far["id"])["error"] == "start"
-    overpass.data = osm.OsmError("occupé")
+    tiles.data = osm.OsmError("occupé")
     away = ask(client, lat=40).json()
     assert finished(client, away["id"])["error"] == "paths"
 
 
-def test_api_cancel(main, client, overpass):  # noqa: F811
+def test_api_cancel(main, client, tiles):  # noqa: F811
     main.settings.set_map_token(TOKEN)
     job = ask(client, km=9, drawing=None).json()
     assert client.delete(f"/t/{TOKEN}/map/routes/{job['id']}").json() == {"cancelled": True}
@@ -226,7 +234,7 @@ def test_text_rules():
 def test_one_way_text_on_a_grid(tmp_path, overpass):
     shape, twice = lettering.outline("LU", False)
     job = gpsart.RouteJob("x")
-    found = gpsart.find_routes(osm.OsmPaths(tmp_path), LAT, LON, 6, shape, "none", None, None, 2, job, job.state,
+    found = gpsart.find_routes(osm.OsmPaths(tmp_path, ("http://one",)), LAT, LON, 6, shape, "none", None, None, 2, job, job.state,
                                closed=False, retraced=twice, rotation=gpsart.TEXT_ROTATION)
     assert found["closed"] is False
     for r in found["routes"]:
@@ -241,10 +249,10 @@ def test_open_drawings_and_large_areas(tmp_path, overpass):
         gpsart.from_drawing([[0, 0], [1, 0], [2, 0]])
     diagonal, job = gpsart.from_drawing([[0, 0], [1, 1]], closed=False), gpsart.RouteJob("x")
     with pytest.raises(gpsart.RouteError, match="large"):
-        gpsart.find_routes(osm.OsmPaths(tmp_path), LAT, LON, 25, diagonal, "none", None, None, 1, job, job.state, closed=False)
+        gpsart.find_routes(osm.OsmPaths(tmp_path, ("http://one",)), LAT, LON, 25, diagonal, "none", None, None, 1, job, job.state, closed=False)
 
 
-def test_api_text(main, client, overpass):  # noqa: F811
+def test_api_text(main, client, tiles):  # noqa: F811
     main.settings.set_map_token(TOKEN)
     assert ask(client, shape=None, text="TROP LONG").status_code == 400
     job = ask(client, shape=None, text="l♥", closed=False, name="L♥").json()
@@ -280,7 +288,7 @@ def test_discovery_prefers_new_streets(tmp_path, overpass, engine, gpx_dir):
     cols = [write_gpx(gpx_dir / f"c{c}.gpx", [(LAT - 22 * dlat, LON + c * dlon), (LAT + 22 * dlat, LON + c * dlon)]) for c in range(0, 23)]
     engine.bulk_ingest(rows + cols)
     job = gpsart.RouteJob("x")
-    found = gpsart.find_loops(osm.OsmPaths(tmp_path), LAT, LON, 5, engine.visible_points(), None, 2, job, job.state)
+    found = gpsart.find_loops(osm.OsmPaths(tmp_path, ("http://one",)), LAT, LON, 5, engine.visible_points(), None, 2, job, job.state)
     assert found["kind"] == "discover" and len(found["routes"]) >= 2
     for r in found["routes"]:
         path = np.array(r["path"])
@@ -295,7 +303,7 @@ def test_discovery_prefers_new_streets(tmp_path, overpass, engine, gpx_dir):
         assert len(steps) - len(set(steps)) <= 2
 
 
-def test_api_discovery(main, client, overpass):  # noqa: F811
+def test_api_discovery(main, client, tiles):  # noqa: F811
     main.settings.set_map_token(TOKEN)
     job = ask(client, shape=None, discover=True, name="Découverte").json()
     done = finished(client, job["id"])

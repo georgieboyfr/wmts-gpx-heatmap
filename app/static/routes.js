@@ -5,6 +5,7 @@
 // le serveur cherche les boucles réelles qui la dessinent le mieux (voir gpsart.py).
 
 const ROUTE_COLOR = "#ff2e63", KNOWN_COLOR = "#8a94a6";
+const STREETS = '<a href="https://openfreemap.org">OpenFreeMap</a> <a href="https://www.openmaptiles.org/">&copy; OpenMapTiles</a>';
 
 function createRoutes(map, { base, T, config, forgotten, message, changed }) {
   const el = (id) => document.getElementById(id);
@@ -290,7 +291,7 @@ function createRoutes(map, { base, T, config, forgotten, message, changed }) {
     const found = result.kind === "discover";
     if (!found) outline = L.polyline(r.outline, { color: "#7b8aa0", weight: 2, dashArray: "4 6", interactive: false }).addTo(map);
     line = L.layerGroup([
-      L.polyline(r.path, { color: "#fff", weight: 8, opacity: 0.85, interactive: false }),
+      L.polyline(r.path, { color: "#fff", weight: 8, opacity: 0.85, interactive: false, attribution: STREETS }),
       ...(found ? r.parts.map(([fresh, a, b]) => L.polyline(r.path.slice(a, b + 1), { color: fresh ? ROUTE_COLOR : KNOWN_COLOR, weight: 5, interactive: false }))
         : [L.polyline(r.path, { color: ROUTE_COLOR, weight: 5, interactive: false })]),
     ]).addTo(map);

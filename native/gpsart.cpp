@@ -448,4 +448,77 @@ int discovery_search(int n, const float *X, const float *Y, int m, const int *A,
   state[0] = state[1];
   return out;
 }
+
+// Carrefours d'un réseau dont on n'a que les traits (voir app/vectiles.py). Deux traits de même
+// niveau qui se croisent ou se touchent se rejoignent ; un pont ou un tunnel (autre niveau) ne
+// rejoint les autres que par ses bouts. seg : x1, y1, x2, y2. ends : 1 = début de ligne, 2 = fin.
+// Rend le nombre d'arêtes, ou -1 si les tableaux de sortie sont trop petits.
+int planarize(int n, const double *seg, const signed char *level, const unsigned char *ends, double tol,
+              int max_nodes, double *nodes, int *node_count, int max_edges, int *edges, int *source) {
+  const double CELL = 64;
+  double x0 = 1e18, y0 = 1e18, x1 = -1e18, y1 = -1e18;
+  for (int i = 0; i < n; i++) for (int k = 0; k < 4; k += 2) { x0 = std::min(x0, seg[4 * i + k]); x1 = std::max(x1, seg[4 * i + k]); y0 = std::min(y0, seg[4 * i + k + 1]); y1 = std::max(y1, seg[4 * i + k + 1]); }
+  if (!n) { *node_count = 0; return 0; }
+  const int cols = (x1 - x0) / CELL + 3, rows = (y1 - y0) / CELL + 3;
+  auto cx = [&](double v) { return (int)((v - x0) / CELL) + 1; }; auto cy = [&](double v) { return (int)((v - y0) / CELL) + 1; };
+  std::vector<std::vector<int>> grid((size_t)cols * rows);
+  auto sweep = [&](int i, auto &&visit) {  // cases que le trait traverse, à tol près
+    const double *s = seg + 4 * i;
+    for (int r = cy(std::min(s[1], s[3]) - tol); r <= cy(std::max(s[1], s[3]) + tol); r++) {
+      double top = y0 + (r - 1) * CELL - tol, low = top + CELL + 2 * tol, a = 0, b = 1, dy = s[3] - s[1];
+      if (std::fabs(dy) > 1e-9) { double p = (top - s[1]) / dy, q = (low - s[1]) / dy; a = std::max(0.0, std::min(p, q)); b = std::min(1.0, std::max(p, q)); if (a > b) continue; }
+      double u = s[0] + a * (s[2] - s[0]), v = s[0] + b * (s[2] - s[0]);
+      for (int c = cx(std::min(u, v) - tol); c <= cx(std::max(u, v) + tol); c++) visit(grid[r * (size_t)cols + c]);
+    }
+  };
+  std::vector<std::vector<double>> cuts(n); std::vector<int> met(n, -1);
+  auto touch = [&](double px, double py, int j) {  // le point (px, py) tombe-t-il sur le trait j ?
+    const double *s = seg + 4 * j; double dx = s[2] - s[0], dy = s[3] - s[1], l2 = dx * dx + dy * dy; if (l2 < 1e-9) return;
+    double t = ((px - s[0]) * dx + (py - s[1]) * dy) / l2; if (t <= 0 || t >= 1) return;
+    if (std::hypot(s[0] + t * dx - px, s[1] + t * dy - py) <= tol) cuts[j].push_back(t);
+  };
+  for (int i = 0; i < n; i++) {
+    const double *a = seg + 4 * i;
+    sweep(i, [&](std::vector<int> &cell) { for (int j : cell) {
+      if (met[j] == i) continue; met[j] = i;
+      const double *b = seg + 4 * j; bool same = level[i] == level[j];
+      if (same || (ends[i] & 1)) touch(a[0], a[1], j);
+      if (same || (ends[i] & 2)) touch(a[2], a[3], j);
+      if (same || (ends[j] & 1)) touch(b[0], b[1], i);
+      if (same || (ends[j] & 2)) touch(b[2], b[3], i);
+      if (!same) continue;
+      double rx = a[2] - a[0], ry = a[3] - a[1], sx = b[2] - b[0], sy = b[3] - b[1], d = rx * sy - ry * sx;
+      if (std::fabs(d) < 1e-9) continue;
+      double t = ((b[0] - a[0]) * sy - (b[1] - a[1]) * sx) / d, u = ((b[0] - a[0]) * ry - (b[1] - a[1]) * rx) / d;
+      if (t > 0 && t < 1 && u > 0 && u < 1) { cuts[i].push_back(t); cuts[j].push_back(u); }
+    } });
+    sweep(i, [&](std::vector<int> &cell) { if (cell.empty() || cell.back() != i) cell.push_back(i); });
+  }
+  // points confondus à tol près : un seul carrefour
+  const double FINE = std::max(tol, 1.0); std::map<std::pair<int, int>, std::vector<int>> near; std::vector<signed char> at; int count = 0; bool full = false;
+  auto node = [&](double x, double y, int lv, bool end) {
+    int c = std::floor((x - x0) / FINE), r = std::floor((y - y0) / FINE), best = -1; double d = tol;
+    for (int v = r - 1; v <= r + 1; v++) for (int u = c - 1; u <= c + 1; u++) {
+      auto it = near.find({v, u}); if (it == near.end()) continue;
+      for (int k : it->second) { if (!end && at[k] != lv && at[k] != 127) continue; double q = std::hypot(nodes[2 * k] - x, nodes[2 * k + 1] - y); if (q <= d) { d = q; best = k; } }
+    }
+    if (best >= 0) { if (end) at[best] = 127; return best; }
+    if (count == max_nodes) { full = true; return 0; }
+    nodes[2 * count] = x; nodes[2 * count + 1] = y; near[{r, c}].push_back(count); at.push_back(end ? 127 : lv); return count++;
+  };
+  // les bouts d'abord : ce sont eux qui relient les niveaux
+  for (int i = 0; i < n; i++) { const double *s = seg + 4 * i; if (ends[i] & 1) node(s[0], s[1], level[i], true); if (ends[i] & 2) node(s[2], s[3], level[i], true); }
+  int m = 0;
+  for (int i = 0; i < n && !full; i++) {
+    const double *s = seg + 4 * i; auto &c = cuts[i]; std::sort(c.begin(), c.end()); c.push_back(1);
+    int from = node(s[0], s[1], level[i], ends[i] & 1);
+    for (double t : c) {
+      int to = node(s[0] + t * (s[2] - s[0]), s[1] + t * (s[3] - s[1]), level[i], t == 1 && (ends[i] & 2));
+      if (to != from) { if (m == max_edges) return -1; edges[2 * m] = from; edges[2 * m + 1] = to; source[m++] = i; }
+      from = to;
+    }
+  }
+  *node_count = count;
+  return full ? -1 : m;
+}
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.1 — 2027-01-01
+
+### Fixes
+- **Create a route** no longer hangs while fetching streets and paths. They now come from OpenFreeMap tiles (OpenStreetMap data) instead of the public Overpass servers, which are overloaded and could keep a search waiting for many minutes. If the service does not answer, the page says so within about two minutes.
+- A cancelled search no longer blocks the next one.
+
+`OVERPASS_URL` still works for those who set it.
+
 ## 1.6.0 — 2027-01-01
 
 ### Features

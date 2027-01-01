@@ -22,7 +22,6 @@ from . import __version__
 
 log = logging.getLogger("osm")
 
-DEFAULT_URLS = ("https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter")
 USER_AGENT = f"wmts-gpx-heatmap/{__version__} (+https://github.com/georgieboyfr/wmts-gpx-heatmap)"
 CELL_LAT, CELL_LON = 0.06, 0.08  # carré d'environ 6,5 km
 MAX_CELLS = 16  # par recherche
@@ -44,7 +43,7 @@ class OsmError(Exception):
 
 
 def urls_from_env(value):
-    urls = tuple(u for u in re.split(r"[\s,]+", (value or "").strip()) if u) or DEFAULT_URLS
+    urls = tuple(u for u in re.split(r"[\s,]+", (value or "").strip()) if u)
     for u in urls:
         if not u.startswith(("http://", "https://")):
             raise ValueError("OVERPASS_URL invalide : adresse(s) http(s)://… attendue(s)")
@@ -105,7 +104,7 @@ class AreaTooLarge(OsmError):
 
 
 class OsmPaths:
-    def __init__(self, folder, urls=DEFAULT_URLS):
+    def __init__(self, folder, urls):
         self.folder = Path(folder)
         self.urls = urls
         self._lock = threading.Lock()

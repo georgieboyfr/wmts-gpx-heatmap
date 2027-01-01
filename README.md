@@ -57,7 +57,7 @@ A ready-to-use image is published for Intel/AMD and ARM machines: **`ghcr.io/geo
 ```yaml
 services:
   wmts-gpx-heatmap:
-    image: ghcr.io/georgieboyfr/wmts-gpx-heatmap:1.6.0
+    image: ghcr.io/georgieboyfr/wmts-gpx-heatmap:1.6.1
     container_name: wmts-gpx-heatmap
     restart: unless-stopped
     user: "1000:1000"                    # owner of the data folders (`id` on the host; often 1026:100 on Synology)
@@ -172,8 +172,8 @@ In the address, the activity `run` covers everything on foot (run, trail run, wa
 
 On `/map`, **Create a route** has two modes. *Discovery* returns loops through as many streets and paths you have never taken as possible (more than about 30 m away from your tracks). *Drawing* looks for real routes shaped like a drawing: tap the map to place the start, pick one of the 21 shapes, type up to 4 characters (letters, digits, ♥) or draw your own, set the distance (2 to 25 km), and compare up to five proposals before downloading a GPX.
 
-- **Who can use it**: a search keeps the server busy for a while and queries OpenStreetMap, so it is only offered when the map is protected by a token (*Privacy* tab). `ROUTES_PUBLIC=1` opens it on a public map. One search runs at a time.
-- **Streets and paths** come from OpenStreetMap (© contributors, ODbL) through public [Overpass](https://wiki.openstreetmap.org/wiki/Overpass_API) servers, by squares of about 6.5 km kept for six months. These shared servers are often busy: the first search in an area can take a minute or two, or ask you to try again. `OVERPASS_URL` sets other servers (one or more addresses, separated by spaces).
+- **Who can use it**: a search keeps the server busy for a while and downloads street data, so it is only offered when the map is protected by a token (*Privacy* tab). `ROUTES_PUBLIC=1` opens it on a public map. One search runs at a time.
+- **Streets and paths** come from OpenStreetMap (© contributors, ODbL) through the vector tiles of [OpenFreeMap](https://openfreemap.org) (© [OpenMapTiles](https://www.openmaptiles.org/)). Only the area of the search is downloaded, usually within seconds, then kept for six months. To use an [Overpass](https://wiki.openstreetmap.org/wiki/Overpass_API) server of your own instead, set `OVERPASS_URL` (one or more addresses, separated by spaces); public ones are often overloaded.
 - **Loop or one way**: text and freehand drawings can end away from the start. As a loop, a word is underlined on the way back. Allow about 3 km per character for the text to read well.
 - **Preference**: streets popular on Strava (if its heatmap is set up), or those you have never taken.
 - **Limits**: it works best in towns, where streets are dense. Elevation is not taken into account, and some passages may be closed: check the route before you go.

@@ -11,11 +11,15 @@
 <body>
 <div id="map"></div>
 <form id="panel" class="panel">
+  <button type="button" id="panel-toggle" class="panel-toggle" aria-controls="panel-body"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2.5 8 12 13l9.5-5zM3 12.2 12 17l9-4.8M3 16.4l9 4.8 9-4.8"/></svg><span id="panel-title"></span><i aria-hidden="true">✕</i></button>
+  <div id="panel-body">
   <label><span id="layer-label">Couche</span><select id="layer"></select></label>
   <label id="new-row" class="check" hidden><input type="checkbox" id="overlay-new"> <span id="new-label"></span></label>
   <label id="strava-row" hidden><span id="strava-label">Strava</span><select id="strava"></select></label>
   <label class="check"><input type="checkbox" id="dark"> <span id="dark-label">Fond sombre</span></label>
+  </div>
 </form>
+<p id="loading" class="message loading" role="status" hidden></p>
 <div id="actions" class="actions">
   <button type="button" id="animate" class="animate" hidden></button>
   <button type="button" id="route-open" class="animate" hidden></button>

@@ -16,6 +16,9 @@ const LANG = lang();
 const T = {
   fr: { layer: "Couche", dark: "Fond sombre", all: "Toutes les années", current: "Année en cours", new: "Nouveaux chemins",
     overlay: "Nouveaux chemins de l'année", stravaOverlay: "Heatmap Strava", stravaOff: "Masquée", strava: "Tout Strava", "strava-unseen": "Jamais parcouru",
+    locate: "Centrer sur ma position", locateDenied: "Position refusée : autorise-la pour ce site dans le navigateur.", locateFailed: "Position introuvable pour l'instant.",
+    filters: "Affichage", showFilters: "Afficher les réglages", hideFilters: "Masquer les réglages",
+    stravaLoading: (done, total) => `Chargement de Strava… ${done}/${total}`,
     stravaError: "Heatmap Strava indisponible : vérifier son adresse dans l'admin.", years: "Par année", sports: "Par sport",
     foot: "À pied", animate: "▶\uFE0E Animer l'année", play: "Lire", pause: "Pause", stop: "Fermer l'animation", speed: "Vitesse", year: "Année", seek: "Jour",
     loading: "Chargement des traces…", noTracks: "Aucune trace de cette couche cette année-là.",
@@ -40,6 +43,9 @@ const T = {
         error: "La recherche a échoué." } }, },
   en: { layer: "Layer", dark: "Dark basemap", all: "All years", current: "Current year", new: "New paths",
     overlay: "New paths this year", stravaOverlay: "Strava heatmap", stravaOff: "Hidden", strava: "All of Strava", "strava-unseen": "Never been there",
+    locate: "Center on my position", locateDenied: "Position denied: allow it for this site in the browser.", locateFailed: "Position not found for now.",
+    filters: "Display", showFilters: "Show settings", hideFilters: "Hide settings",
+    stravaLoading: (done, total) => `Loading Strava… ${done}/${total}`,
     stravaError: "Strava heatmap unavailable: check its address in the admin.", years: "By year", sports: "By sport",
     foot: "On foot", animate: "▶\uFE0E Animate the year", play: "Play", pause: "Pause", stop: "Close the animation", speed: "Speed", year: "Year", seek: "Day",
     loading: "Loading tracks…", noTracks: "No track of this layer that year.",
@@ -90,10 +96,73 @@ function fillLayers(select, layers) {
   }
 }
 
+// replié d'office sur un petit écran, puis comme on l'a laissé
+function setupPanel() {
+  const panel = $("panel"), toggle = $("panel-toggle");
+  let folded = matchMedia("(max-width: 600px)").matches;
+  try {
+    const saved = localStorage.getItem("map-panel");
+    if (saved) folded = saved === "folded";
+  } catch (e) { /* stockage indisponible */ }
+  const show = () => {
+    panel.classList.toggle("folded", folded);
+    toggle.setAttribute("aria-expanded", !folded);
+    toggle.setAttribute("aria-label", folded ? T.showFilters : T.hideFilters);
+  };
+  toggle.addEventListener("click", () => {
+    folded = !folded;
+    try { localStorage.setItem("map-panel", folded ? "folded" : "open"); } catch (e) { /* stockage indisponible */ }
+    show();
+  });
+  $("panel-title").textContent = T.filters;
+  show();
+}
+
+// la position reste dans le navigateur : rien n'est envoyé au serveur
+function addLocate(map) {
+  if (!navigator.geolocation || !window.isSecureContext) return;
+  const control = L.control({ position: "topleft" });
+  let button, here = null, errorTimer = 0;
+  const done = () => { button.classList.remove("busy"); button.disabled = false; };
+  function found({ coords }) {
+    done();
+    const at = [coords.latitude, coords.longitude];
+    if (here) map.removeLayer(here);
+    here = L.layerGroup([
+      L.circle(at, { radius: coords.accuracy, color: "#1a73e8", weight: 1, opacity: 0.5, fillOpacity: 0.12, interactive: false }),
+      L.circleMarker(at, { radius: 8, color: "#fff", weight: 3, fillColor: "#1a73e8", fillOpacity: 1, interactive: false }),
+    ]).addTo(map);
+    map.setView(at, Math.max(map.getZoom(), 15));
+  }
+  function failed(error) {
+    done();
+    message(error.code === error.PERMISSION_DENIED ? T.locateDenied : T.locateFailed);
+    clearTimeout(errorTimer);
+    errorTimer = setTimeout(() => message(""), 6000);
+  }
+  control.onAdd = () => {
+    const box = L.DomUtil.create("div", "leaflet-bar locate");
+    button = L.DomUtil.create("button", "", box);
+    button.type = "button";
+    button.title = T.locate;
+    button.setAttribute("aria-label", T.locate);
+    button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="2.2" class="dot"/><path d="M12 1.8v3.7M12 18.5v3.7M1.8 12h3.7M18.5 12h3.7"/></svg>';
+    L.DomEvent.disableClickPropagation(box);
+    button.addEventListener("click", () => {
+      button.classList.add("busy");
+      button.disabled = true;
+      navigator.geolocation.getCurrentPosition(found, failed, { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 });
+    });
+    return box;
+  };
+  control.addTo(map);
+}
+
 async function main() {
   document.documentElement.lang = LANG;
   $("layer-label").textContent = T.layer;
   $("dark-label").textContent = T.dark;
+  setupPanel();
   $("new-label").textContent = T.overlay;
   $("strava-label").textContent = T.stravaOverlay;
   if (typeof L === "undefined") return message(T.noLeaflet);
@@ -129,24 +198,43 @@ async function main() {
   }
   else map.setView([46.6, 2.4], 6);
 
+  addLocate(map);
   const [minZoom, maxZoom] = info.zoom;
   let shown = [];
   const tiles = (id) => L.tileLayer(`${base}/tiles/${encodeURIComponent(id)}/{z}/{x}/{y}{r}.png`, { minZoom, maxZoom: 19, maxNativeZoom: maxZoom });
 
   // sous les traces perso ; un message si aucune tuile n'arrive (proxy arrêté, session expirée)
   let stravaDown = false;
+  let loadingTimer = 0;
+  // rien avant une demi-seconde : des tuiles déjà en mémoire arrivent sans qu'on ait à attendre
+  function stravaProgress(done, total) {
+    const box = $("loading");
+    if (done >= total) {
+      clearTimeout(loadingTimer);
+      loadingTimer = 0;
+      box.hidden = true;
+      return;
+    }
+    box.textContent = T.stravaLoading(done, total);
+    if (!loadingTimer) loadingTimer = setTimeout(() => { box.hidden = false; message(""); }, 500);
+  }
+
   function stravaTiles() {
     const source = info.strava.find((l) => l.id === $("strava").value);
     if (!source) return [];
     const [lo, hi] = source.zoom;
-    let ok = 0, failed = 0;
+    let ok = 0, failed = 0, asked = 0;
     const layer = L.tileLayer(`${base}/tiles/${source.id}/{z}/{x}/{y}.png`, {
       minZoom: lo, maxZoom: 19, maxNativeZoom: hi, opacity: source.id === "strava" ? 0.65 : 0.9, attribution: '&copy; <a href="https://www.strava.com/maps/global-heatmap">Strava</a>',
     });
-    layer.on("loading", () => { ok = failed = 0; });
-    layer.on("tileload", () => { ok++; });
-    layer.on("tileerror", () => { failed++; });
+    const progress = () => { if (shown.includes(layer)) stravaProgress(ok + failed, asked); };
+    layer.on("loading", () => { ok = failed = asked = 0; });
+    layer.on("tileloadstart", () => { asked++; progress(); });
+    layer.on("tileabort", () => { asked--; progress(); });
+    layer.on("tileload", () => { ok++; progress(); });
+    layer.on("tileerror", () => { failed++; progress(); });
     layer.on("load", () => {
+      stravaProgress(0, 0);
       if (!ok && !failed) return;
       stravaDown = !ok;
       remember();
@@ -169,6 +257,7 @@ async function main() {
     if (player.active) ids.length = 0;  // l'animation dessine elle-même les traces
     else if ($("overlay-new").checked && fresh.id !== ids[0]) ids.push(fresh.id);
     stravaDown = false;
+    stravaProgress(0, 0);
     const under = player.active ? [] : stravaTiles();
     shown = [...under, ...ids.map(tiles)];
     shown.forEach((l) => l.addTo(map));

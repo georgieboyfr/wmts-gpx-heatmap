@@ -1280,9 +1280,11 @@ class HeatmapEngine:
         _save_png(img, buf, compress_level=1)  # servi en local : vitesse avant taille
         return buf.getvalue()
 
-    def near_tracks(self, z, x, y, scale, radius_m):
+    def near_tracks(self, z, x, y, scale, radius_m, directions=False):
         """Pixels d'une tuile (256 × scale) à moins de radius_m d'une trace visible, None s'il n'y
-        en a pas. Une zone masquée l'est aussi ici : rien n'y est signalé comme parcouru."""
+        en a pas. Une zone masquée l'est aussi ici : rien n'y est signalé comme parcouru.
+        Avec `directions` : (pixels proches, distance en part du rayon, direction de la trace la plus
+        proche en y et en x)."""
         pts = self.visible_points()
         if not len(pts):
             return None
@@ -1313,9 +1315,21 @@ class HeatmapEngine:
                 draw.point(run.ravel().tolist(), fill=0)
             else:
                 draw.line(run.ravel().tolist(), fill=0)
-        near = ndimage.distance_transform_edt(np.asarray(lines)) <= half * fine
-        near = near[pad * fine:(pad + TILE_SIZE) * fine, pad * fine:(pad + TILE_SIZE) * fine]
-        return near.repeat(scale // fine, axis=0).repeat(scale // fine, axis=1) if near.any() else None
+        window = (slice(pad * fine, (pad + TILE_SIZE) * fine),) * 2
+
+        def enlarge(a):
+            return a.repeat(scale // fine, axis=0).repeat(scale // fine, axis=1)
+        if not directions:
+            near = ndimage.distance_transform_edt(np.asarray(lines))[window] <= half * fine
+            return enlarge(near) if near.any() else None
+        gap, (row, col) = ndimage.distance_transform_edt(np.asarray(lines), return_indices=True)
+        gap = gap[window]
+        near = gap <= half * fine
+        if not near.any():
+            return None
+        rows, cols = np.ogrid[window]
+        away = np.maximum(gap, 1e-6)
+        return tuple(enlarge(a) for a in (near, gap / (half * fine), (row[window] - rows) / away, (col[window] - cols) / away))
 
     def hd_tile(self, z, x, y, key=None):
         """Fichier de la tuile @2x (512 px), calculée à la première demande puis gardée. Elle

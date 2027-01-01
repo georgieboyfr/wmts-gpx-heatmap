@@ -233,3 +233,35 @@ def test_street_beside_a_boulevard_is_found_up_to_the_crossing():
     far[:, 190:194] = (255, 230, 150, 255)
     assert not alpha(strava.LEAST)[302, :200].any()
     assert alpha(strava.LEAST_QUIET)[302, :200].all()
+
+
+def test_quiet_streets_up_close():
+    """Une rue pâle mais large est montrée avec les rues calmes ; pas un passage isolé, ni sans elles."""
+    far = np.zeros((512, 512, 4), dtype=np.uint8)
+    near = np.zeros((512, 512, 4), dtype=np.uint8)
+    for offset, alpha in ((-4, 40), (-3, 70), (-2, 100), (-1, 115), (0, 120), (1, 115), (2, 100), (3, 70), (4, 40)):
+        near[200 + offset] = (100, 20, 60, alpha)
+    near[400] = (100, 20, 60, 60)
+    shown = [np.asarray(Image.open(io.BytesIO(strava.unseen_detail(png(near), lambda scale: None, png(far), 1, 0, 4, least))))[..., 3]
+             for least in (strava.LEAST, strava.LEAST_QUIET)]
+    assert not shown[0].any()
+    assert shown[1][200].all() and not shown[1][380:420].any()
+
+
+def test_streets_crossing_own_tracks_stay_whole(main, tmp_path):  # noqa: F811
+    """Une rue qui croise une trace n'est rognée qu'au carrefour ; celle qui la longe est connue."""
+    t = mercantile.tile(2.0, 48.85, 15)
+    b = mercantile.bounds(t)
+    lat = (b.north + b.south) / 2
+    main.engine.bulk_ingest([write_gpx(tmp_path / "gpx" / "a.gpx", [(lat, b.west), (lat, b.east)])])
+    near = np.zeros((512, 512, 4), dtype=np.uint8)
+    meter = 512 / (40075016.686 * np.cos(np.radians(lat)) / 2 ** 15)
+    beside = 256 - round(24 * meter)  # parallèle, à 24 m
+    near[beside - 2:beside + 3] = near[:, 298:303] = (255, 150, 30, 255)
+    far = np.full((512, 512, 4), (255, 150, 30, 255), dtype=np.uint8)
+    out = np.asarray(Image.open(io.BytesIO(strava.unseen_detail(
+        png(near), lambda scale: main.engine.near_tracks(15, t.x, t.y, scale, strava.UNSEEN_RADIUS_M, True), png(far), 1, 1, 8))))[..., 3]
+    assert not out[beside, :280].any() and not out[beside, 320:].any()
+    across = out[:, 300] > 0
+    assert across[:256 - round(18 * meter)].mean() > 0.9 and across[256 + round(18 * meter):].all()
+    assert not across[256 - round(10 * meter):256 + round(10 * meter)].any()

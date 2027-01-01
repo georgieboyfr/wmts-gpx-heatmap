@@ -25,7 +25,7 @@ from scipy import ndimage
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
-from . import lettering, novelty, osm
+from . import lettering, novelty, osm, vectiles
 from .heatmap import HeatmapEngine
 from .jobs import JobCancelled
 
@@ -195,6 +195,26 @@ def search(x, y, edges, length, weight, liked, shape, closed, retraced, start, t
         raise JobCancelled()
     return [{"length": float(m[0]), "gap": float(m[1]), "liked": float(m[2]), "path": paths[k, :sizes[k]].copy(), "outline": outline[k].copy()}
             for k, m in enumerate(metrics[:n])]
+
+
+def planarize(seg, level, ends, tolerance):
+    """Réseau (carrefours, arêtes, trait d'origine de chaque arête) formé par des traits."""
+    seg = np.ascontiguousarray(seg, dtype=np.float64)
+    level, ends = np.ascontiguousarray(level, dtype=np.int8), np.ascontiguousarray(ends, dtype=np.uint8)
+    fn, count = _library().planarize, ctypes.c_int()
+    fn.restype = ctypes.c_int
+    room = 4 * len(seg) + 1000
+    while True:  # de longs traits très croisés demandent plus de place
+        nodes, edges, source = np.zeros((room, 2)), np.zeros((room, 2), dtype=np.int32), np.zeros(room, dtype=np.int32)
+        n = fn(ctypes.c_int(len(seg)), *(v.ctypes.data_as(ctypes.c_void_p) for v in (seg, level, ends)), ctypes.c_double(tolerance),
+               ctypes.c_int(room), nodes.ctypes.data_as(ctypes.c_void_p), ctypes.byref(count),
+               ctypes.c_int(room), edges.ctypes.data_as(ctypes.c_void_p), source.ctypes.data_as(ctypes.c_void_p))
+        if n >= 0:
+            break
+        if room > 30_000_000:
+            raise RuntimeError("réseau de rues trop dense")
+        room *= 4
+    return nodes[:count.value].copy(), edges[:n].copy(), source[:n].copy()
 
 
 def search_loops(x, y, edges, length, weight, fresh, liked, start, target_m, threads, state):
@@ -410,7 +430,8 @@ class RouteFinder:
     """Une recherche à la fois : elle occupe tous les cœurs qu'on lui laisse."""
 
     def __init__(self, folder, urls, threads):
-        self.paths = osm.OsmPaths(folder, urls)
+        # serveur Overpass seulement si on en a choisi un : les publics sont saturés
+        self.paths = osm.OsmPaths(folder, urls) if urls else vectiles.VectorPaths(folder, planarize)
         self.threads = threads
         self._lock = threading.Lock()
         self._jobs = OrderedDict()
@@ -421,7 +442,7 @@ class RouteFinder:
     def submit(self, name, find=find_routes, **request):
         """Lance la recherche, ou rend None si une autre est en cours."""
         with self._lock:
-            if any(j.status == "running" for j in self._jobs.values()):
+            if any(j.status == "running" and not j.state[2] for j in self._jobs.values()):
                 return None
             job = RouteJob(name)
             self._jobs[job.id] = job

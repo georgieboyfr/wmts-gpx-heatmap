@@ -7,7 +7,7 @@ RUN g++ -std=c++17 -O3 -fno-math-errno -fno-trapping-math -shared -fPIC -pthread
 FROM python:3.12-slim
 
 LABEL org.opencontainers.image.title="wmts-gpx-heatmap" \
-      org.opencontainers.image.version="1.6.0"
+      org.opencontainers.image.version="1.6.1"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
